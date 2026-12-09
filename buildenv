@@ -4,7 +4,7 @@
 
 # LuaJIT has no releases: the v2.1 branch is pinned to a commit so that
 # builds are reproducible. The s390x interpreter comes from LuaJIT PR #631
-# (patches/0001), the z/OS (XPLINK64) support from patches/0002 and 0003.
+# (patches/0001), the z/OS (XPLINK64) support from patches/0002-0005.
 LUAJIT_COMMIT="1ee778a4e37122d8ca7d5733c590a47dafd6b15c"
 # Commit time of LUAJIT_COMMIT (.relver in the tarball): LuaJIT's version
 # is 2.1.<commit time>. Update both together.
@@ -28,11 +28,11 @@ export ZOPEN_COMP="CLANG"
 
 export ZOPEN_CONFIGURE="skip"
 
-# Interpreter only for now: the JIT compiler and the FFI are not yet
-# available for s390x/z/OS. LuaJIT's Makefile does not use CPPFLAGS or LDLIBS,
+# Interpreter and FFI: the JIT compiler is not yet available for
+# s390x/z/OS. LuaJIT's Makefile does not use CPPFLAGS or LDLIBS,
 # so pass all flags explicitly.
 # GIT_RELVER=: keeps src/luajit_relver.txt (see zopen_pre_build).
-LUAJIT_MAKE_VARS="BUILDMODE=static GIT_RELVER=: CC=\"\$CC\" CFLAGS=\"\$CPPFLAGS \$CFLAGS\" LDFLAGS=\"\$LDFLAGS\" LIBS=\"\$LIBS\" XCFLAGS=\"-DLUAJIT_DISABLE_JIT -DLUAJIT_DISABLE_FFI -DLUAJIT_USE_SYSMALLOC\""
+LUAJIT_MAKE_VARS="BUILDMODE=static GIT_RELVER=: CC=\"\$CC\" CFLAGS=\"\$CPPFLAGS \$CFLAGS\" LDFLAGS=\"\$LDFLAGS\" LIBS=\"\$LIBS\" XCFLAGS=\"-DLUAJIT_DISABLE_JIT -DLUAJIT_USE_SYSMALLOC\""
 export ZOPEN_MAKE_MINIMAL=1
 export ZOPEN_MAKE_OPTS="-j\${ZOPEN_NUM_JOBS} ${LUAJIT_MAKE_VARS}"
 export ZOPEN_INSTALL_MINIMAL=1

@@ -99,4 +99,25 @@ check("dump/load", load(string.dump(function(a) return a * 3 end))(14) == 42)
 -- coroutine yield across pcall
 local co = coroutine.wrap(function() local ok, v = pcall(function() return coroutine.yield(1) + 1 end); return v end)
 check("yield across pcall", co() == 1 and co(41) == 42)
+-- FFI
+local ffi = require("ffi")
+ffi.cdef[[
+typedef struct { int a; double b; } smoke_s;
+size_t strlen(const char *);
+int snprintf(char *, size_t, const char *, ...);
+double strtod(const char *, char **);
+void qsort(void *, size_t, size_t, int (*)(const void *, const void *));
+]]
+local s = ffi.new("smoke_s", 3, 2.5)
+check("ffi cdata", s.a == 3 and s.b == 2.5 and ffi.sizeof("smoke_s") == 16 and tostring(2LL^40) == "1099511627776LL")
+check("ffi call", ffi.C.strlen("hello") == 5 and ffi.C.strtod("3.25", nil) == 3.25)
+local buf = ffi.new("char[64]")
+local nb = ffi.C.snprintf(buf, 64, "%d|%s|%.2f", ffi.new("int", 42), "x", 2.5)
+check("ffi varargs", nb == 9 and ffi.string(buf) == "42|x|2.50")
+local arr = ffi.new("int[6]", 5, 3, 9, 1, 7, 2)
+ffi.C.qsort(arr, 6, 4, function(x, y)
+  local p, q = ffi.cast("const int *", x)[0], ffi.cast("const int *", y)[0]
+  return p < q and -1 or (p > q and 1 or 0)
+end)
+check("ffi callback", arr[0] == 1 and arr[2] == 3 and arr[5] == 9)
 print("done")

@@ -4,8 +4,8 @@
 
 LuaJIT — a Just-In-Time Compiler for Lua.
 
-This port builds LuaJIT 2.1 for z/OS. It currently provides the **interpreter**:
-the JIT compiler and the FFI are not available yet.
+This port builds LuaJIT 2.1 for z/OS. It provides the **interpreter** and the **FFI**;
+the JIT compiler is not available yet.
 
 ## What you get
 
@@ -14,6 +14,9 @@ the JIT compiler and the FFI are not available yet.
 - `libluajit-5.1.a`, the headers in `include/luajit-2.1` and `luajit.pc`, to embed LuaJIT
   in C/C++ programs (static library; there is no DLL yet).
 - The `jit.*` modules in `share/luajit-2.1` (`.env` adds them to `LUA_PATH`).
+- The FFI library (`require("ffi")`): C data types, calls to C functions with the XPLINK64
+  calling convention (also varargs, structs by value and complex numbers) and Lua
+  callbacks.
 
 Lua scripts can be ASCII/UTF-8 or EBCDIC: tagged files (for example IBM-1047) are
 converted, untagged EBCDIC files are detected by zoslib. Files that `luajit` writes are
@@ -22,8 +25,14 @@ tagged ISO8859-1.
 ## Limitations
 
 - No JIT compiler (`jit.status()` returns `false`, `jit.on()` raises "no JIT compiler for
-  this architecture (yet)") and no FFI (`require("ffi")` fails). Lua code runs in the
-  interpreter.
+  this architecture (yet)"). Lua code runs in the interpreter.
+- `ffi.C` finds functions that the program or its DLLs export (`dlsym()`) and the common
+  C library and POSIX functions from a built-in table, because the C runtime does not
+  export them. Other C runtime functions are not found by name. `ffi.load()` loads DLLs;
+  their functions must be exported. `ffi.os` is `"POSIX"`; C declarations written for
+  Linux (struct layouts, constants) may not match z/OS.
+- `long double` and vector types are not supported in C calls; FFI calls with more than
+  34 argument slots raise an error.
 - Language Environment cannot extend the stack while LuaJIT's interpreter runs, so very
   deep nesting of C and Lua calls (for example a `string.gsub` callback that calls itself)
   is limited by the initial stack. `luajit` starts with `STACK64(16M,1M,128M)` (more than
@@ -36,8 +45,9 @@ LuaJIT does not support s390x upstream. The port uses:
 
 - `patches/0001-s390x-support-PR631.patch`: the s390x interpreter from
   [LuaJIT PR #631](https://github.com/LuaJIT/LuaJIT/pull/631) (Linux on IBM Z).
-- `patches/0002-zos-interpreter-XPLINK-glue.patch`, `patches/0003-zos-build-fixes.patch`
-  and `patches/0004-zos-faster-arithmetic-and-LE-options.patch`:
+- `patches/0002-zos-interpreter-XPLINK-glue.patch`, `patches/0003-zos-build-fixes.patch`,
+  `patches/0004-zos-faster-arithmetic-and-LE-options.patch` and
+  `patches/0005-zos-ffi.patch`:
   z/OS support. The interpreter keeps its own register conventions and converts at the
   boundaries to the XPLINK64 calling convention of the C code. It calls C functions
   through a table of function descriptors (the GOT that LuaJIT already has for MIPS).
