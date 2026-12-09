@@ -1,0 +1,294 @@
+From 5f6755daf8bb3e90211e25938d756ddb5577dcc6 Mon Sep 17 00:00:00 2001
+From: Mike Grossmann <mike.grossmann.de@gmail.com>
+Date: Wed, 9 Dec 2026 23:18:01 +0100
+Subject: [PATCH] s390x/z/OS: faster arithmetic, LE options for luajit
+
+- ADD/SUB/MUL: when an operand is a double or the int op overflows,
+  compute in floating point instead of calling lj_meta_arith.
+- DIV: accept int operands.
+- MOD: int path (dsgfr, sign of the divisor as lj_vm_modi) and FP path
+  (x - floor(x/y)*y as lj_vm_foldarith), instead of lj_meta_arith.
+- luajit.c on z/OS: HEAPPOOLS64(ON) (faster malloc) and a 16M initial
+  STACK64 (LE cannot extend the stack in the VM code).
+
+Signed-off-by: Mike Grossmann <mike.grossmann.de@gmail.com>
+---
+ src/luajit.c      |  11 +++
+ src/vm_s390x.dasc | 213 ++++++++++++++++++++++++----------------------
+ 2 files changed, 120 insertions(+), 104 deletions(-)
+
+diff --git a/src/luajit.c b/src/luajit.c
+index 65d55c3c..4f314047 100644
+--- a/src/luajit.c
++++ b/src/luajit.c
+@@ -19,6 +19,17 @@
+ 
+ #include "lj_arch.h"
+ 
++#if LJ_TARGET_ZOS
++/* Language Environment options for the luajit program (programs that embed
++** LuaJIT set their own):
++** - HEAPPOOLS64(ON): much faster malloc/free of the small blocks LuaJIT
++**   allocates with LUAJIT_USE_SYSMALLOC.
++** - STACK64: LE cannot extend the stack while the interpreter runs (no PPA1
++**   in the VM code), so start with a larger stack for deep C<->Lua nesting.
++*/
++#pragma runopts(HEAPPOOLS64(ON),STACK64(16M,1M,128M))
++#endif
++
+ #if LJ_TARGET_POSIX
+ #include <unistd.h>
+ #define lua_stdin_is_tty()	isatty(0)
+diff --git a/src/vm_s390x.dasc b/src/vm_s390x.dasc
+index 7f0b2ae7..16781188 100644
+--- a/src/vm_s390x.dasc
++++ b/src/vm_s390x.dasc
+@@ -2830,139 +2830,144 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+     |  sllg RA, RA, 3
+     |.endmacro
+     |
+-    |.macro ins_arithfp, ins
+-    |  ins_arithpre
++    |// Load the operands of an arithmetic op: RB = left/variable operand,
++    |// RC = right/constant operand (TValues). The operand order of NV ops is
++    |// handled by arith_tofp/the int code.
++    |.macro arith_load
+     ||vk = ((int)op - BC_ADDVN) / (BC_ADDNV-BC_ADDVN);
+-    ||switch (vk) {
+-    ||case 0:
+-    |   ld f0, 0(RB, BASE)
+-    |   ld f1, 0(RC, KBASE)
+-    |   lg RB, 0(RB, BASE)
+-    |   lg RC, 0(RC, KBASE)
+-    |   checknumtp RB, ->vmeta_arith_vno
+-    |   checknumtp RC, ->vmeta_arith_vno
+-    |   ins f0, f1
+-    ||  break;
+-    ||case 1:
+-    |   ld f1, 0(RB, BASE)
+-    |   ld f0, 0(RC, KBASE)
+-    |   lg RB, 0(RB, BASE)
+-    |   lg RC, 0(RC, KBASE)
+-    |   checknumtp RB, ->vmeta_arith_nvo
+-    |   checknumtp RC, ->vmeta_arith_nvo
+-    |   ins f0, f1
+-    ||  break;
+-    ||default:
+-    |   ld f0, 0(RB, BASE)
+-    |   ld f1, 0(RC, BASE)
+-    |   lg RB, 0(RB, BASE)
+-    |   lg RC, 0(RC, BASE)
+-    |   checknumtp RB, ->vmeta_arith_vvo
+-    |   checknumtp RC, ->vmeta_arith_vvo
+-    |   ins f0, f1
+-    ||  break;
++    ||if (vk == 2) {
++    |  lg RB, 0(RB, BASE)
++    |  lg RC, 0(RC, BASE)
++    ||} else {
++    |  lg RB, 0(RB, BASE)
++    |  lg RC, 0(RC, KBASE)
+     ||}
+-    |  std f0, 0(RA, BASE)
+-    |  ins_next
+     |.endmacro
+     |
+-    |.macro ins_arithdn, intins
+-    |  ins_arithpre
+-    ||vk = ((int)op - BC_ADDVN) / (BC_ADDNV-BC_ADDVN);
++    |// Convert the number in reg (int or double) to a double in freg.
++    |// Anything else goes to target. Clobbers ITYPE.
++    |.macro tofp, freg, reg, target
++    |  srag ITYPE, reg, 47
++    |  clfi ITYPE, LJ_TISNUM
++    |  jh target
++    |  ldgr freg, reg
++    |  jl >7
++    |  cdfbr freg, reg
++    |7:
++    |.endmacro
++    |
++    |// f0 = left operand, f1 = right operand as doubles (after arith_load).
++    |.macro arith_tofp
+     ||switch (vk) {
+     ||case 0:
+-    |   lg RB, 0(RB, BASE)
+-    |   lg RC, 0(RC, KBASE)
+-    |   checkint RB, ->vmeta_arith_vno
+-    |   checkint RC, ->vmeta_arith_vno
+-    |   intins RB, RC; jo ->vmeta_arith_vno
++    |  tofp f0, RB, ->vmeta_arith_vno
++    |  tofp f1, RC, ->vmeta_arith_vno
+     ||  break;
+     ||case 1:
+-    |   lg RB, 0(RB, BASE)
+-    |   lg RC, 0(RC, KBASE)
+-    |   checkint RB, ->vmeta_arith_nvo
+-    |   checkint RC, ->vmeta_arith_nvo
+-    |   intins RC, RB; jo ->vmeta_arith_nvo
++    |  tofp f0, RC, ->vmeta_arith_nvo
++    |  tofp f1, RB, ->vmeta_arith_nvo
+     ||  break;
+     ||default:
+-    |   lg RB, 0(RB, BASE)
+-    |   lg RC, 0(RC, BASE)
+-    |   checkint RB, ->vmeta_arith_vvo
+-    |   checkint RC, ->vmeta_arith_vvo
+-    |   intins RB, RC; jo ->vmeta_arith_vvo
++    |  tofp f0, RB, ->vmeta_arith_vvo
++    |  tofp f1, RC, ->vmeta_arith_vvo
+     ||  break;
+     ||}
++    |.endmacro
++    |
++    |// Integer op if both operands are ints and there is no overflow,
++    |// otherwise floating-point op, otherwise metamethod.
++    |.macro ins_arithdn, intins, fpins
++    |  ins_arithpre
++    |  arith_load
++    |  checkint RB, >5
++    |  checkint RC, >5
+     ||if (vk == 1) {
+-    |   // setint RC
+-    |   stg RC, 0(RA, BASE)
++    |  lgr TMPR1, RC
++    |  intins TMPR1, RB; jo >5
+     ||} else {
+-    |   // setint RB
+-    |   stg RB, 0(RA, BASE)
++    |  lgr TMPR1, RB
++    |  intins TMPR1, RC; jo >5
+     ||}
++    |  stg TMPR1, 0(RA, BASE)	// High word keeps the int tag.
++    |  ins_next
++    |5:
++    |  arith_tofp
++    |  fpins f0, f1
++    |  std f0, 0(RA, BASE)
+     |  ins_next
+     |.endmacro
+ 
+     |  // RA = dst, RB = src1 or num const, RC = src2 or num const
+   case BC_ADDVN: case BC_ADDNV: case BC_ADDVV:
+-    |  ins_arithdn ar
++    |  ins_arithdn ar, adbr
+     break;
+   case BC_SUBVN: case BC_SUBNV: case BC_SUBVV:
+-    |  ins_arithdn sr
++    |  ins_arithdn sr, sdbr
+     break;
+   case BC_MULVN: case BC_MULNV: case BC_MULVV:
+     |  ins_arithpre
+-    |  // For multiplication we use msgfr and check if the result
+-    |  // fits in an int32_t.
+-    switch(op) {
+-    case BC_MULVN:
+-      |  lg RB, 0(RB, BASE)
+-      |  lg RC, 0(RC, KBASE)
+-      |  checkint RB, ->vmeta_arith_vno
+-      |  checkint RC, ->vmeta_arith_vno
+-      |  lgfr RB, RB
+-      |  msgfr RB, RC
+-      |  lgfr RC, RB
+-      |  cgr RB, RC; jne ->vmeta_arith_vno
+-      break;
+-    case BC_MULNV:
+-      |  lg RB, 0(RB, BASE)
+-      |  lg RC, 0(RC, KBASE)
+-      |  checkint RB, ->vmeta_arith_nvo
+-      |  checkint RC, ->vmeta_arith_nvo
+-      |  lgfr RB, RB
+-      |  msgfr RB, RC
+-      |  lgfr RC, RB
+-      |  cgr RB, RC; jne ->vmeta_arith_nvo
+-      break;
+-    default:
+-      |  lg RB, 0(RB, BASE)
+-      |  lg RC, 0(RC, BASE)
+-      |  checkint RB, ->vmeta_arith_vvo
+-      |  checkint RC, ->vmeta_arith_vvo
+-      |  lgfr RB, RB
+-      |  msgfr RB, RC
+-      |  lgfr RC, RB
+-      |  cgr RB, RC; jne ->vmeta_arith_vvo
+-      break;
+-    }
+-    |  llgfr RB, RB
+-    |  setint RB
+-    |  stg RB, 0(RA, BASE)
++    |  arith_load
++    |  checkint RB, >5
++    |  checkint RC, >5
++    |  // Multiply to 64 bits and check that the result fits in an int32_t.
++    |  lgfr TMPR1, RB
++    |  msgfr TMPR1, RC
++    |  lgfr TMPR0, TMPR1
++    |  cgr TMPR1, TMPR0; jne >5
++    |  llgfr TMPR1, TMPR1
++    |  setint TMPR1
++    |  stg TMPR1, 0(RA, BASE)
++    |  ins_next
++    |5:
++    |  arith_tofp
++    |  mdbr f0, f1
++    |  std f0, 0(RA, BASE)
+     |  ins_next
+     break;
+   case BC_DIVVN: case BC_DIVNV: case BC_DIVVV:
+-    |  ins_arithfp ddbr
+-    break;
+-  // TODO: implement fast mod operation.
+-  // x86_64 does floating point mod, however it might be better to use integer mod.
+-  case BC_MODVN:
+-    |  j ->vmeta_arith_vno
+-    break;
+-  case BC_MODNV:
+-    |  j ->vmeta_arith_nvo
++    |  ins_arithpre
++    |  arith_load
++    |  arith_tofp
++    |  ddbr f0, f1
++    |  std f0, 0(RA, BASE)
++    |  ins_next
+     break;
+-  case BC_MODVV:
+-    |  j ->vmeta_arith_vvo
++  case BC_MODVN: case BC_MODNV: case BC_MODVV:
++    |  ins_arithpre
++    |  arith_load
++    |  checkint RB, >5
++    |  checkint RC, >5
++    |  // Dividend in TMPR1 (odd register of the pair r0/r1), divisor in ITYPE.
++    ||if (vk == 1) {
++    |  lgfr TMPR1, RC
++    |  lgr ITYPE, RB
++    ||} else {
++    |  lgfr TMPR1, RB
++    |  lgr ITYPE, RC
++    ||}
++    |  ltr ITYPE, ITYPE; je >5		// x % 0 is NaN: use the FP path.
++    |  dsgfr TMPR0, ITYPE		// r0 = remainder (sign of dividend).
++    |  ltr TMPR0, TMPR0; je >1
++    |  // The result has the sign of the divisor (as lj_vm_modi).
++    |  lr TMPR1, TMPR0
++    |  xr TMPR1, ITYPE
++    |  ltr TMPR1, TMPR1; jnl >1		// Same sign (CC 1 = negative).
++    |  ar TMPR0, ITYPE
++    |1:
++    |  llgfr TMPR0, TMPR0
++    |  setint TMPR0
++    |  stg TMPR0, 0(RA, BASE)
++    |  ins_next
++    |5:
++    |  // x - floor(x/y)*y, as lj_vm_foldarith.
++    |  arith_tofp
++    |  ldr f2, f0
++    |  ddbr f2, f1
++    |  fidbra f2, 7, f2, 0
++    |  mdbr f2, f1
++    |  sdbr f0, f2
++    |  std f0, 0(RA, BASE)
++    |  ins_next
+     break;
+   case BC_POW:
+     |  ins_ABC

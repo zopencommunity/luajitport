@@ -2,6 +2,16 @@
 -- check: "OK   <name>" or "FAIL <name>", then "done".
 local function check(name, ok) print((ok and "OK   " or "FAIL ")..name) end
 check("arith", 7*6 == 42 and 2^10 == 1024 and 7 % 3 == 1 and 7.5 % 2 == 1.5)
+-- Arithmetic in the interpreter: int and double operands, int overflow, mod
+-- signs. Variables (not literals), so the parser does not fold constants.
+local function id(x) return x end
+local i7, im7, i3, d5, imax, imin = id(7), id(-7), id(3), id(0.5), id(2147483647), id(-2147483648)
+check("arith mixed", i7 + d5 == 7.5 and d5 - i7 == -6.5 and i7 * d5 == 3.5 and i7 / id(2) == 3.5)
+check("arith overflow", imax + 1 == 2147483648 and imin - 1 == -2147483649 and imax * 2 == 4294967294)
+check("arith mod", i7 % i3 == 1 and im7 % i3 == 2 and i7 % -i3 == -2 and im7 % -i3 == -1
+  and imin % id(-1) == 0 and id(7.5) % 2 == 1.5 and id(-7.5) % 2 == 0.5)
+local z = i7 % id(0) check("arith mod 0", z ~= z)
+check("arith string coercion", "10" % i3 == 1 and i7 + " 3 " == 10)
 check("string", ("hello"):upper() == "HELLO" and #"abc" == 3 and ("a,b"):find(",") == 2)
 check("concat", "a".."b"..1 .."c" == "ab1c")
 check("format", string.format("%5.2f|%d|%s", 3.14159, 42, "x") == " 3.14|42|x")

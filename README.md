@@ -24,9 +24,11 @@ tagged ISO8859-1.
 - No JIT compiler (`jit.status()` returns `false`, `jit.on()` raises "no JIT compiler for
   this architecture (yet)") and no FFI (`require("ffi")` fails). Lua code runs in the
   interpreter.
-- Very deep nesting of C and Lua calls (more than about 1000 levels, for example a
-  `string.gsub` callback that calls itself) can exhaust the initial stack. Raise it with
-  `_CEE_RUNOPTS="STACK64(16M,1M,128M)"` if you need more.
+- Language Environment cannot extend the stack while LuaJIT's interpreter runs, so very
+  deep nesting of C and Lua calls (for example a `string.gsub` callback that calls itself)
+  is limited by the initial stack. `luajit` starts with `STACK64(16M,1M,128M)` (more than
+  6000 levels). Programs that embed LuaJIT should set a larger initial `STACK64` too, and
+  `HEAPPOOLS64(ON)`, which makes LuaJIT's many small allocations much faster.
 
 ## How it is built
 
@@ -34,7 +36,8 @@ LuaJIT does not support s390x upstream. The port uses:
 
 - `patches/0001-s390x-support-PR631.patch`: the s390x interpreter from
   [LuaJIT PR #631](https://github.com/LuaJIT/LuaJIT/pull/631) (Linux on IBM Z).
-- `patches/0002-zos-interpreter-XPLINK-glue.patch` and `patches/0003-zos-build-fixes.patch`:
+- `patches/0002-zos-interpreter-XPLINK-glue.patch`, `patches/0003-zos-build-fixes.patch`
+  and `patches/0004-zos-faster-arithmetic-and-LE-options.patch`:
   z/OS support. The interpreter keeps its own register conventions and converts at the
   boundaries to the XPLINK64 calling convention of the C code. It calls C functions
   through a table of function descriptors (the GOT that LuaJIT already has for MIPS).
