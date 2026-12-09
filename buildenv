@@ -1,46 +1,45 @@
-
 ###
 ### Build control file for the LuaJIT port
 ###
 
-###
-### Required Environment Variables
-###
+# LuaJIT has no releases: the v2.1 branch is pinned to a commit so that
+# builds are reproducible. The s390x interpreter comes from LuaJIT PR #631
+# (patches/0001), the z/OS (XPLINK64) support from patches/0002 and 0003.
+LUAJIT_COMMIT="1ee778a4e37122d8ca7d5733c590a47dafd6b15c"
+# Commit time of LUAJIT_COMMIT (.relver in the tarball): LuaJIT's version
+# is 2.1.<commit time>. Update both together.
+LUAJIT_RELVER="1787165859"
 
-## Specify the default build line, either 'DEV' or 'STABLE' (default: STABLE)
-export ZOPEN_BUILD_LINE="DEV"
+export ZOPEN_NAME="luajit-2.1.${LUAJIT_RELVER}"
 
-## Required IF ZOPEN_BUILD_LINE='STABLE'
-export ZOPEN_STABLE_URL=""  # Specify the stable build URL (either git or tarball)
-export ZOPEN_STABLE_DEPS="" # Specify the stable build dependencies.
+export ZOPEN_BUILD_LINE="STABLE"
+export ZOPEN_STABLE_URL="https://github.com/LuaJIT/LuaJIT/archive/${LUAJIT_COMMIT}.tar.gz"
+export ZOPEN_STABLE_DEPS="make zoslib coreutils"
+export ZOPEN_TYPE="TARBALL"
 
-## Required IF ZOPEN_BUILD_LINE='DEV'
-export ZOPEN_DEV_URL="https://luajit.org/git/luajit.git"   # Specify the dev build URL
-export ZOPEN_DEV_DEPS="zoslib make grep"  # Specify the dev build dependencies
-
-## Specify a space-delimited list of applicable categories.
-## See tool_categories.txt for valid options
 export ZOPEN_CATEGORIES="language"
-
-## Runtime zopen tool dependencies to be installed alongside the tool.
 export ZOPEN_RUNTIME_DEPS=""
-
-## Runtime system prerequisites; supply the name of the system pre-requisties.
-## Current available prerequisites: zos24 zos25 zos31 procfs (see https://github.com/zopencommunity/meta/blob/main/include/prereq.sh for a current list)
 export ZOPEN_SYSTEM_PREREQ=""
-
+export ZOPEN_COMP="CLANG"
 
 ###
 ### Build stage control environment variables
 ###
 
-#export ZOPEN_BOOTSTRAP="skip" ## Bootstrap program to run (defaults to './bootstrap')
-#export ZOPEN_CHECK="skip"     ## Check program to run (defaults to 'make')
-#export ZOPEN_CONFIGURE="skip" ## Configuration program to run (defaults to './configure')
-#export ZOPEN_INSTALL="skip"   ## Installation program to run (defaults to 'make')
-#export ZOPEN_MAKE="skip"      ## Build program to run (defaults to 'make')
-#export ZOPEN_CLEAN=""         ## Clean up program to run (defaults to 'make')
+export ZOPEN_CONFIGURE="skip"
 
+# Interpreter only for now: the JIT compiler and the FFI are not yet
+# available for s390x/z/OS. LuaJIT's Makefile does not use CPPFLAGS or LDLIBS,
+# so pass all flags explicitly.
+# GIT_RELVER=: keeps src/luajit_relver.txt (see zopen_pre_build).
+LUAJIT_MAKE_VARS="BUILDMODE=static GIT_RELVER=: CC=\"\$CC\" CFLAGS=\"\$CPPFLAGS \$CFLAGS\" LDFLAGS=\"\$LDFLAGS\" LIBS=\"\$LIBS\" XCFLAGS=\"-DLUAJIT_DISABLE_JIT -DLUAJIT_DISABLE_FFI -DLUAJIT_USE_SYSMALLOC\""
+export ZOPEN_MAKE_MINIMAL=1
+export ZOPEN_MAKE_OPTS="-j\${ZOPEN_NUM_JOBS} ${LUAJIT_MAKE_VARS}"
+export ZOPEN_INSTALL_MINIMAL=1
+export ZOPEN_INSTALL_OPTS="install PREFIX=\${ZOPEN_INSTALL_DIR} ${LUAJIT_MAKE_VARS}"
+export ZOPEN_CHECK_MINIMAL=1
+export ZOPEN_CHECK="./src/luajit"
+export ZOPEN_CHECK_OPTS="\${ZOPEN_ROOT}/tests/smoke.lua"
 
 ###
 ### Required user-supplied functions
@@ -52,18 +51,20 @@ zopen_check_results()
   pfx="$2"
   chk="$1/$2_check.log"
 
-  # Echo the following information to gauge build health
-  echo "actualFailures:0"
-  echo "totalTests:1"
+  # tests/smoke.lua prints "OK   <name>" or "FAIL <name>" per check
+  # and "done" at the end; a missing "done" counts as a failure.
+  ok=$(grep -c "^OK " "${chk}")
+  failed=$(grep -c "^FAIL " "${chk}")
+  grep -q "^done" "${chk}" || failed=$((failed + 1))
+  echo "actualFailures:${failed}"
+  echo "totalTests:$((ok + failed))"
   echo "expectedFailures:0"
-  echo "expectedTotalTests:1"
 }
 
 zopen_get_version()
 {
-  # Modify to echo the version of your tool/library
-  # Rather than hardcoding the version, obtain the version by running the tool/library
-  echo "1.0.0"
+  # e.g. "LuaJIT 2.1.1755625059 -- Copyright ..." -> 2.1.1755625059
+  ./src/luajit -v | cut -f2 -d' '
 }
 
 
@@ -71,10 +72,15 @@ zopen_get_version()
 ### Optional user-supplied functions for zopen-build
 ###
 
-#zopen_append_to_env() {
-  ## This function runs as part of generation of the .env file. The output of the
-  ## function is appended to .env.
-#}
+zopen_append_to_env()
+{
+  # The jit.* modules (used by luajit -b, -j*) are installed in
+  # share/luajit-2.1. LuaJIT only looks under its build prefix by default.
+  # ";;" keeps the default search path.
+cat <<ZZ
+export LUA_PATH="\$PWD/share/luajit-2.1/?.lua;\${LUA_PATH:-;}"
+ZZ
+}
 
 #zopen_append_to_setup(){
   ## This function runs as part of generation of the setup.sh file. The output of
@@ -105,9 +111,17 @@ zopen_get_version()
   ## This function runs after the 'buildenv' is processed.
 #}
 
-#zopen_pre_build(){
-  ## This function runs before the 'make' step of the build is run.
-#}
+zopen_pre_build()
+{
+  # The version is 2.1.<commit time>. The Makefile takes the commit time from
+  # git if there is a .git directory, but zopen creates its own repository
+  # for patching. Use .relver from the tarball (filled in by git archive),
+  # so that the version only depends on the pinned commit.
+  if [ "$(cat .relver)" != "${LUAJIT_RELVER}" ]; then
+    printError "LUAJIT_RELVER (${LUAJIT_RELVER}) does not match .relver ($(cat .relver))"
+  fi
+  cp .relver src/luajit_relver.txt
+}
 
 #zopen_pre_check(){
   ## This function runs before the 'check' step of the build is run.
