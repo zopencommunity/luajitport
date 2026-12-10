@@ -152,6 +152,10 @@ check("jit ffi calls", hot(function()
   local s, strs = 0, { "a", "abc", "abcdefgh" }
   for i = 1, 300 do s = s + tonumber(ffi.C.strlen(strs[i % 3 + 1])) + tonumber(strlenp("xy")) end
   return s == 1800 end))
+check("jit ffi vararg", hot(function()
+  local buf, n = ffi.new("char[32]"), 0
+  for i = 1, 300 do n = n + ffi.C.snprintf(buf, 32, "%.2f|%d", i * 0.5, ffi.cast("int", i)) end
+  return n == 2674 and ffi.string(buf) == "150.00|300" end))
 check("profiler", (function()
   local prof, n = require("jit.profile"), 0
   prof.start("i1", function() n = n + 1 end)
