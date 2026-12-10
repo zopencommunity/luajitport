@@ -552,10 +552,10 @@ index fd4e7116..014f9542 100644
  {
 diff --git a/src/lj_asm_s390x.h b/src/lj_asm_s390x.h
 new file mode 100644
-index 00000000..e539ad01
+index 00000000..3fda0501
 --- /dev/null
 +++ b/src/lj_asm_s390x.h
-@@ -0,0 +1,1877 @@
+@@ -0,0 +1,1871 @@
 +/*
 +** s390x IR assembler (SSA IR -> machine code).
 +** Copyright (C) 2005-2026 Mike Pall. See Copyright Notice in luajit.h
@@ -686,12 +686,6 @@ index 00000000..e539ad01
 +{
 +  UNUSED(as); UNUSED(ir); UNUSED(ci);
 +  return REGSP_HINT(RID_RET);
-+}
-+
-+
-+static void asm_mcode_fixup(MCode *mcode, MSize size)
-+{
-+  UNUSED(mcode); UNUSED(size);
 +}
 +
 +
@@ -2458,10 +2452,10 @@ index c63ad3e4..80438786 100644
  /* Initialize instruction dispatch table and hot counters. */
 diff --git a/src/lj_emit_s390x.h b/src/lj_emit_s390x.h
 new file mode 100644
-index 00000000..1e93d9f6
+index 00000000..42b6bce0
 --- /dev/null
 +++ b/src/lj_emit_s390x.h
-@@ -0,0 +1,283 @@
+@@ -0,0 +1,274 @@
 +/*
 +** s390x instruction emitter.
 +** Copyright (C) 2005-2026 Mike Pall. See Copyright Notice in luajit.h
@@ -2556,15 +2550,6 @@ index 00000000..1e93d9f6
 +static void emit_ril(ASMState *as, S390Ins ins, Reg r1, int32_t i)
 +{
 +  emit_ins(as, ins | S390F_RR1(r1) | S390F_I32(i));
-+}
-+
-+/* op r1,d12(x2,b2) (RX). */
-+static void emit_rx(ASMState *as, S390Ins ins, Reg r1, Reg x2, Reg b2,
-+		    int32_t d)
-+{
-+  lj_assertA(checkd12(d), "bad 12 bit displacement");
-+  emit_ins(as, ins | S390F_RR1(r1) | S390F_RR2(x2) | S390F_B2(b2) |
-+	       S390F_D12(d));
 +}
 +
 +/* op r1,d20(x2,b2) (RXY), op r1,d12(x2,b2) (RXE). */
