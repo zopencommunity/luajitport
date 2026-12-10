@@ -404,7 +404,7 @@ index 3c63033b..3addb5c3 100644
 +  regname = regname
 +}
 diff --git a/src/lj_arch.h b/src/lj_arch.h
-index 4d793f13..68378775 100644
+index 4d793f13..c23317db 100644
 --- a/src/lj_arch.h
 +++ b/src/lj_arch.h
 @@ -497,13 +497,13 @@
@@ -423,6 +423,17 @@ index 4d793f13..68378775 100644
  
  #else
  #error "No target architecture defined"
+@@ -660,6 +660,10 @@
+ 
+ #if defined(LUAJIT_DISABLE_PROFILE)
+ #define LJ_HASPROFILE		0
++#elif LJ_TARGET_ZOS
++/* z/OS does not deliver SIGPROF while the VM or a trace runs. */
++#define LJ_HASPROFILE		1
++#define LJ_PROFILE_PTHREAD	1
+ #elif LJ_TARGET_POSIX
+ #define LJ_HASPROFILE		1
+ #define LJ_PROFILE_SIGPROF	1
 diff --git a/src/lj_asm.c b/src/lj_asm.c
 index fd4e7116..014f9542 100644
 --- a/src/lj_asm.c
@@ -466,10 +477,10 @@ index fd4e7116..014f9542 100644
  {
 diff --git a/src/lj_asm_s390x.h b/src/lj_asm_s390x.h
 new file mode 100644
-index 00000000..16be5c69
+index 00000000..e539ad01
 --- /dev/null
 +++ b/src/lj_asm_s390x.h
-@@ -0,0 +1,1787 @@
+@@ -0,0 +1,1877 @@
 +/*
 +** s390x IR assembler (SSA IR -> machine code).
 +** Copyright (C) 2005-2026 Mike Pall. See Copyright Notice in luajit.h
@@ -498,6 +509,7 @@ index 00000000..16be5c69
 +static void asm_tvstore64(ASMState *as, Reg base, Reg xr, int32_t ofs,
 +			  IRRef ref);
 +static MCode *asm_insfwd(MCode *p, S390Ins ins);
++static void asm_guardcc(ASMState *as, uint32_t mask);
 +
 +
 +
@@ -560,7 +572,11 @@ index 00000000..16be5c69
 +
 +static void asm_prof(ASMState *as, IRIns *ir)
 +{
-+  UNUSED(ir); asm_nyi(as);
++  UNUSED(ir);
++  asm_guardcc(as, S390CC_NE);  /* Exit if HOOK_PROFILE is set. */
++  emit_ri(as, S390I_TMLL, RID_TMP, HOOK_PROFILE);
++  emit_lso(as, S390I_LLGC, RID_TMP, RID_DISPATCH,
++	   dispofs(as, &J2G(as->J)->hookmask));
 +}
 +
 +
@@ -810,8 +826,13 @@ index 00000000..16be5c69
 +    Reg dest = ra_dest(as, ir, RSET_FPR);
 +    Reg left = ra_alloc1(as, ir->op1, RSET_FPR);
 +    emit_rre(as, S390I_LCDBR, dest, left);
-+  } else {
-+    asm_nyi(as);
++  } else {  /* Integer negation (no overflow check, like the other ops). */
++    Reg dest = ra_dest(as, ir, RSET_GPR);
++    Reg left = ra_alloc1(as, ir->op1, RSET_GPR);
++    if (irt_is64(ir->t))
++      emit_rre(as, S390I_LCGR, dest, left);
++    else
++      emit_rr(as, S390I_LCR, dest, left);
 +  }
 +}
 +
@@ -1088,7 +1109,67 @@ index 00000000..16be5c69
 +** FP arg). r1 = function descriptor. Other signatures are NYI.
 +** Stack arguments are NYI.
 +*/
-+static void asm_gencall(ASMState *as, const CCallInfo *ci, IRRef *args)
++#if LJ_ABI_XPLINK
++/* Offset of the argument slots below sp for lj_vm_xpcall_m (vm_s390x.dasc). */
++#define XPCALL_SLOTS	(-1024)
++
++/* General XPLINK64 call: each arg takes a slot. The first four FP args go
++** in f0/f2/f4/f6, all other args are stored in their slot below sp.
++** lj_vm_xpcall_m loads slots 0-2 into r1-r3 and copies the others into the
++** callee's argument area. freg holds a function descriptor or is RID_NONE.
++*/
++static void asm_gencall_xpm(ASMState *as, const CCallInfo *ci, IRRef *args,
++			    Reg freg)
++{
++  uint32_t n, nargs = CCI_XNARGS(ci), nfpr = 0;
++  RegSet fpargs = RID2RSET(RID_F0)|RID2RSET(RID_F2)|RID2RSET(RID_F4)|
++		  RID2RSET(RID_F6);
++  emit_ril(as, S390I_BRASL, RID_LR,
++	   emit_reldist(as, asm_vmcode(lj_vm_xpcall_m), 3));
++  if (freg != RID_NONE)
++    emit_rre(as, S390I_LGR, RID_R1, freg);
++  else
++    emit_loadu64(as, RID_R1, (uint64_t)(uintptr_t)ci->func);
++  emit_ri(as, S390I_LGHI, RID_R0, (int32_t)nargs);
++  for (n = 0; n < nargs; n++) {
++    IRRef ref = args[n];
++    int32_t ofs = XPCALL_SLOTS + 8*(int32_t)n;
++    IRIns *ir;
++    if (!ref) continue;
++    ir = IR(ref);
++    if (irt_isfp(ir->t)) {
++      if (nfpr < 4) {
++	Reg fpr = RID_F0 + 2*nfpr++;
++	lj_assertA(rset_test(as->freeset, fpr), "reg %d not free", fpr);
++	ra_leftov(as, fpr, ref);
++      } else if (irt_isfloat(ir->t)) {
++	asm_nyi(as);  /* NYI: float args in the argument area. */
++      } else {
++	Reg src = ra_alloc1(as, ref, RSET_FPR & ~fpargs);
++	emit_lso(as, S390I_STDY, src, RID_SP, ofs);
++      }
++    } else {
++      RegSet allow = RSET_GPR;
++      if (freg != RID_NONE) rset_clear(allow, freg);
++      if (irref_isk(ref)) {
++	int64_t k = irt_is64(ir->t) ? (int64_t)ir_k64(ir)->u64 :
++		    irt_isu32(ir->t) ? (int64_t)(uint32_t)ir->i :
++		    (int64_t)ir->i;
++	emit_lso(as, S390I_STG, ra_allock(as, (intptr_t)k, allow), RID_SP, ofs);
++      } else if (irt_is64(ir->t)) {
++	emit_lso(as, S390I_STG, ra_alloc1(as, ref, allow), RID_SP, ofs);
++      } else {  /* The ABI wants 32 bit args extended to 64 bits. */
++	Reg src = ra_alloc1(as, ref, allow);
++	emit_lso(as, S390I_STG, RID_TMP, RID_SP, ofs);
++	emit_rre(as, irt_isu32(ir->t) ? S390I_LLGFR : S390I_LGFR, RID_TMP, src);
++      }
++    }
++  }
++}
++#endif
++
++static void asm_gencallx(ASMState *as, const CCallInfo *ci, IRRef *args,
++			 Reg freg)
 +{
 +  uint32_t n, nargs = CCI_XNARGS(ci);
 +  Reg gpr, fpr = REGARG_FIRSTFPR;
@@ -1097,7 +1178,8 @@ index 00000000..16be5c69
 +  ** int args go to r1-r3 or the arg area by their position. The ELF-style
 +  ** setup below (ints in r2-r6) maps to this if all FP args come after the
 +  ** int args (lj_vm_xpcall), or if one FP arg is followed by at most two
-+  ** int args (lj_vm_xpcall_f: r2, r3 stay).
++  ** int args (lj_vm_xpcall_f: r2, r3 stay). Everything else goes through
++  ** asm_gencall_xpm().
 +  */
 +  uint32_t nfp = 0, nint = 0, fpfirst = 0;
 +  int fplast = 1;
@@ -1110,21 +1192,28 @@ index 00000000..16be5c69
 +      nint++;
 +    }
 +  }
-+  if (!(fplast || (nfp == 1 && fpfirst == 1 && nint <= 2)) ||
-+      (nfp && (ci->flags & CCI_VARARG)))  /* Vararg FP args go in GPRs. */
-+    asm_nyi(as);  /* NYI: XPLINK argument slots for this signature. */
-+  fpfirst = !fplast;
++  if (nfp && (ci->flags & CCI_VARARG))
++    asm_nyi(as);  /* NYI: vararg calls with FP args (passed in GPRs). */
 +  if (ci == &lj_ir_callinfo[IRCALL_lj_vm_next]) {  /* VM code, ELF conv. */
 +    emit_call(as, (ASMFunction)(void *)asm_vmcode(lj_vm_next));
-+  } else if (ci->func || nfp) {
++  } else if (!((fplast && nint <= REGARG_NUMGPR && nfp <= REGARG_NUMFPR) ||
++	       (nfp == 1 && fpfirst == 1 && nint <= 2))) {
++    asm_gencall_xpm(as, ci, args, freg);
++    return;
++  } else {
++    fpfirst = !fplast;
 +    emit_ril(as, S390I_BRASL, RID_LR,
 +	     emit_reldist(as, fpfirst ? asm_vmcode(lj_vm_xpcall_f) :
 +				       asm_vmcode(lj_vm_xpcall), 3));
-+    if (ci->func)
++    if (freg != RID_NONE)
++      emit_rre(as, S390I_LGR, RID_R1, freg);
++    else
 +      emit_loadu64(as, RID_R1, (uint64_t)(uintptr_t)ci->func);
 +  }
 +#else
-+  if (ci->func)
++  if (freg != RID_NONE)
++    emit_rr(as, S390I_BASR, RID_LR, freg);
++  else if (ci->func)
 +    emit_call(as, ci->func);
 +#endif
 +  /* Block free arg regs. r6 is callee-saved, so it may hold a live value
@@ -1139,8 +1228,8 @@ index 00000000..16be5c69
 +    if (ref) {
 +      IRIns *ir = IR(ref);
 +      if (irt_isfp(ir->t)) {
-+	if (fpr > REGARG_LASTFPR || irt_isfloat(ir->t))
-+	  asm_nyi(as);  /* NYI: stack args, float args. */
++	if (fpr > REGARG_LASTFPR)
++	  asm_nyi(as);  /* NYI: stack args. */
 +	lj_assertA(rset_test(as->freeset, fpr),
 +		   "reg %d not free", fpr);  /* Must have been evicted. */
 +	ra_leftov(as, fpr, ref);
@@ -1158,6 +1247,11 @@ index 00000000..16be5c69
 +      }
 +    }
 +  }
++}
++
++static void asm_gencall(ASMState *as, const CCallInfo *ci, IRRef *args)
++{
++  asm_gencallx(as, ci, args, RID_NONE);
 +}
 +
 +/* Setup result reg/sp for call. Evict scratch regs. */
@@ -1195,6 +1289,7 @@ index 00000000..16be5c69
 +  CCallInfo ci;
 +  IRRef func;
 +  IRIns *irf;
++  Reg freg = RID_NONE;
 +  ci.flags = asm_callx_flags(as, ir);
 +  asm_collectargs(as, ir, &ci, args);
 +  asm_setupresult(as, ir, &ci);
@@ -1203,15 +1298,11 @@ index 00000000..16be5c69
 +  if (irref_isk(func)) {  /* Call to constant address. */
 +    ci.func = (ASMFunction)(ir_k64(irf)->u64);
 +  } else {  /* Need a non-argument register for indirect calls. */
-+#if LJ_ABI_XPLINK
-+    asm_nyi(as);  /* NYI: indirect calls through a function descriptor. */
-+#else
-+    Reg freg = ra_alloc1(as, func, RSET_RANGE(RID_R7, RID_R13+1)-RSET_FIXED);
-+    emit_rr(as, S390I_BASR, RID_LR, freg);
++    /* On z/OS a C function pointer points to a function descriptor. */
++    freg = ra_alloc1(as, func, RSET_RANGE(RID_R7, RID_R13+1) & ~RSET_FIXED);
 +    ci.func = (ASMFunction)(void *)0;
-+#endif
 +  }
-+  asm_gencall(as, &ci, args);
++  asm_gencallx(as, &ci, args, freg);
 +}
 +
 +/* -- GC handling --------------------------------------------------------- */
@@ -1918,9 +2009,19 @@ index 00000000..16be5c69
 +      Reg left = ra_alloc1(as, lref, RSET_FPR);
 +      Reg dest = ra_dest(as, ir, RSET_GPR);
 +      lj_assertA(!irt_isu32(ir->t), "bad CONV u32.fp emitted");
-+      if (irt_isu64(ir->t))
-+	asm_nyi(as);
-+      else if (irt_is64(ir->t))
++      if (irt_isu64(ir->t) && st == IRT_NUM) {
++	/* Like lj_vm_num2u64: signed conversion, unless it overflows (result
++	** is 2^63-1 or -2^63, so +2^63+1 gives 0 or 1). Then unsigned.
++	*/
++	emit_rrfm(as, S390I_LOCGR, dest, S390CC_L, RID_TMP);
++	emit_ril(as, S390I_CLGFI, RID_R0, 2);
++	emit_rre(as, S390I_AGR, RID_R0, dest);
++	emit_loadu64(as, RID_R0, U64x(80000000,00000001));
++	emit_rrfm(as, S390I_CLGDBR, RID_TMP, 5, left);
++	emit_rrfm(as, S390I_CGDBR, dest, 5, left);
++      } else if (irt_isu64(ir->t)) {
++	asm_nyi(as);  /* NYI: float to uint64_t. */
++      } else if (irt_is64(ir->t))
 +	emit_rrfm(as, st == IRT_NUM ? S390I_CGDBR : S390I_CGEBR, dest, 5, left);
 +      else
 +	emit_rrfm(as, st == IRT_NUM ? S390I_CFDBR : S390I_CFEBR, dest, 5, left);
@@ -2652,6 +2753,31 @@ index e88651f2..1e340809 100644
    else if (!J->mcmax)  /* Switch to a new range (already flushed). */
      goto newrange;
    /* First try a contiguous area below the last one (if in range). */
+diff --git a/src/lj_profile.c b/src/lj_profile.c
+index ea65fcb8..035d471e 100644
+--- a/src/lj_profile.c
++++ b/src/lj_profile.c
+@@ -190,7 +190,8 @@ static void profile_trigger(ProfileState *ps)
+ static void profile_signal(int sig)
+ {
+   UNUSED(sig);
+-  profile_trigger(&profile_state);
++  if (profile_state.g)  /* A pending signal may arrive while stopping. */
++    profile_trigger(&profile_state);
+ }
+ 
+ /* Start profiling timer. */
+@@ -359,8 +360,9 @@ LUA_API void luaJIT_profile_stop(lua_State *L)
+   ProfileState *ps = &profile_state;
+   global_State *g = ps->g;
+   if (G(L) == g) {  /* Only stop profiler if started by this VM. */
+-    ps->g = NULL;
++    /* Stop the timer first: z/OS delivers a pending SIGPROF in setitimer(). */
+     profile_timer_stop(ps);
++    ps->g = NULL;
+     g->hookmask &= ~HOOK_PROFILE;
+     lj_dispatch_update(g, 0);
+ #if LJ_HASJIT
 diff --git a/src/lj_record.c b/src/lj_record.c
 index 6afe2035..d6a4d10b 100644
 --- a/src/lj_record.c
@@ -2688,7 +2814,7 @@ index 7611068f..859b66c9 100644
      }
    }
 diff --git a/src/lj_target_s390x.h b/src/lj_target_s390x.h
-index dfd395d9..8204cd05 100644
+index dfd395d9..3e73277f 100644
 --- a/src/lj_target_s390x.h
 +++ b/src/lj_target_s390x.h
 @@ -16,7 +16,7 @@
@@ -2797,7 +2923,7 @@ index dfd395d9..8204cd05 100644
  
  #define sps_scale(slot)		(4 * (int32_t)(slot))
  #define sps_align(slot)		(((slot) - SPS_FIXED + 1) & ~1)
-@@ -68,13 +115,235 @@ enum {
+@@ -68,13 +115,236 @@ enum {
  /* This definition must match with the *.dasc file(s). */
  typedef struct {
    lua_Number fpr[RID_NUM_FPR];	/* Floating-point registers. */
@@ -2920,6 +3046,7 @@ index dfd395d9..8204cd05 100644
 +/* RRF-e: op r1,m3,r2 (m3 = rounding mode). */
 +#define S390I_CFDBR	S390I_RRE(0xb399)
 +#define S390I_CGDBR	S390I_RRE(0xb3a9)
++#define S390I_CLGDBR	S390I_RRE(0xb3ad)
 +#define S390I_FIDBR	S390I_RRE(0xb35f)
 +
 +/* RRF-a (distinct operands, z196): op r1,r2,r3 */
@@ -3037,10 +3164,10 @@ index dfd395d9..8204cd05 100644
 +
  #endif
 diff --git a/src/lj_vm.h b/src/lj_vm.h
-index 3f2eb58d..c222b701 100644
+index 3f2eb58d..c7341704 100644
 --- a/src/lj_vm.h
 +++ b/src/lj_vm.h
-@@ -59,9 +59,22 @@ LJ_ASMF void lj_vm_callhook(void);
+@@ -59,9 +59,23 @@ LJ_ASMF void lj_vm_callhook(void);
  LJ_ASMF void lj_vm_profhook(void);
  LJ_ASMF void lj_vm_IITERN(void);
  
@@ -3056,6 +3183,7 @@ index 3f2eb58d..c222b701 100644
 +/* C calls from traces go through the VM's XPLINK call trampolines. */
 +LJ_ASMF void lj_vm_xpcall(void);
 +LJ_ASMF void lj_vm_xpcall_f(void);
++LJ_ASMF void lj_vm_xpcall_m(void);
 +#else
  LJ_ASMF char lj_vm_exit_handler[];
  LJ_ASMF char lj_vm_exit_interp[];
@@ -3087,7 +3215,7 @@ index 59f87240..9f6ae37a 100644
  
  #if LJ_TARGET_X86 && __ELF__ && __PIC__
 diff --git a/src/vm_s390x.dasc b/src/vm_s390x.dasc
-index 4ae164c6..f39d4307 100644
+index 4ae164c6..7ea07f86 100644
 --- a/src/vm_s390x.dasc
 +++ b/src/vm_s390x.dasc
 @@ -214,10 +214,10 @@
@@ -3201,8 +3329,17 @@ index 4ae164c6..f39d4307 100644
    |
    |->vm_rethook:			// Dispatch target for return hooks.
    |  llgc RD, (DISPATCH_GL(hookmask))(DISPATCH)
-@@ -2101,8 +2127,24 @@ static void build_subroutines(BuildCtx *ctx)
-   |  stg r0, 0
+@@ -2097,12 +2123,31 @@ static void build_subroutines(BuildCtx *ctx)
+   |  br TMPR1
+   |
+   |->cont_hook:				// Continue from hook yield.
+-  |  stg r0, 0
+-  |  stg r0, 0
++  |  // BASE = base, RB = meta base (pseudo frame of lua_yield()).
++  |  la PC, 4(PC)
++  |  lg RA, -40(RB)
++  |  st RA, SAVE_MULTRES		// Restore MULTRES for *M ins.
++  |  j <4
    |
    |->vm_hotloop:			// Hot loop counter underflow.
 -  |  stg r0, 0
@@ -3228,7 +3365,7 @@ index 4ae164c6..f39d4307 100644
    |
    |->vm_callhook:			// Dispatch target for call hooks.
    |  stg PC, SAVE_PC
-@@ -2141,8 +2183,60 @@ static void build_subroutines(BuildCtx *ctx)
+@@ -2141,25 +2186,203 @@ static void build_subroutines(BuildCtx *ctx)
    |  br RB
    |
    |->cont_stitch:			// Trace stitching.
@@ -3290,8 +3427,21 @@ index 4ae164c6..f39d4307 100644
 +  |.endif
    |
    |->vm_profhook:			// Dispatch target for profiler hook.
-   |  stg r0, 0
-@@ -2152,14 +2246,131 @@ static void build_subroutines(BuildCtx *ctx)
+-  |  stg r0, 0
+-  |  stg r0, 0
++#if LJ_HASPROFILE
++  |  lg L:RB, SAVE_L
++  |  stg BASE, L:RB->base
++  |  lgr CARG2, PC
++  |  lgr CARG1, L:RB
++  |  ccall lj_dispatch_profile		// (lua_State *L, const BCIns *pc)
++  |  // HOOK_PROFILE is off again, so re-dispatch to dynamic instruction.
++  |  lg BASE, L:RB->base
++  |  aghi PC, -4
++  |  j ->cont_nop
++#endif
+   |
+   |//-----------------------------------------------------------------------
    |//-- Trace exit handler -------------------------------------------------
    |//-----------------------------------------------------------------------
    |
@@ -3429,7 +3579,48 @@ index 4ae164c6..f39d4307 100644
    |
    |//-----------------------------------------------------------------------
    |//-- Math helper functions ----------------------------------------------
-@@ -2400,9 +2611,54 @@ static void build_subroutines(BuildCtx *ctx)
+@@ -2272,6 +2495,40 @@ static void build_subroutines(BuildCtx *ctx)
+   |  lg r14, -8(sp)
+   |  br r14
+   |
++  |// General call from traces (asm_gencall_xpm): r1 = function descriptor,
++  |// r0 = number of argument slots. Slot i is at sp-1024+8*i (XPCALL_SLOTS
++  |// in lj_asm_s390x.h), FP args are already in f0/f2/f4/f6. Slots 0-2 go
++  |// to r1-r3, the others to the argument area. Up to 32 slots: the 512
++  |// bytes below sp hold the argument area and the saved registers.
++  |->vm_xpcall_m:
++  |  stg r14, -8(sp)
++  |  stg r7, -16(sp)
++  |  stg r6, -24(sp)
++  |  lay r7, -2560(sp)			// XPLINK sp (biased), 512 bytes for
++  |  nill r7, 0xffe0			// the arg area, 32-byte aligned.
++  |  lg r5, 0(r1)			// Environment.
++  |  lg r6, 8(r1)			// Entry point.
++  |  sllg r0, r0, 3
++  |  lghi r2, 24
++  |1:  // Copy slots 3..n-1.
++  |  cgr r2, r0; jhe >2
++  |  lg r3, -1024(r2, sp)
++  |  stg r3, 2176(r2, r7)
++  |  aghi r2, 8
++  |  j <1
++  |2:
++  |  lg r1, -1024(sp)
++  |  lg r2, -1016(sp)
++  |  lg r3, -1008(sp)
++  |  lgr r4, r7
++  |  basr r7, r6
++  |  bcr r0, r0			// NOP (0x0700), XPLINK returns to r7+2.
++  |  lgr CRET1, r3
++  |  lg r6, -24(sp)
++  |  lg r7, -16(sp)
++  |  lg r14, -8(sp)
++  |  br r14
++  |
+   |// Entry points called from C (exported as lj_vm_*, see buildvm_asm.c).
+   |// Save the XPLINK callee-saved registers in a new DSA, set up an ELF-like
+   |// caller frame (160 bytes, used by saveregs) directly below the DSA and
+@@ -2400,9 +2657,54 @@ static void build_subroutines(BuildCtx *ctx)
  #ifdef LUA_USE_ASSERT
  #endif
    |
@@ -3485,7 +3676,7 @@ index 4ae164c6..f39d4307 100644
    |.endif
    |
    |//-----------------------------------------------------------------------
-@@ -2415,7 +2671,7 @@ static void build_subroutines(BuildCtx *ctx)
+@@ -2415,7 +2717,7 @@ static void build_subroutines(BuildCtx *ctx)
    |  // (global_State *g, CTState *cts), arguments are in cts->cb already.
    |  saveregs
    |  lgr DISPATCH, CARG1
@@ -3494,7 +3685,7 @@ index 4ae164c6..f39d4307 100644
    |  lgr CARG1, CARG2			// CTState *cts
    |  lgr CARG2, sp			// void *cf
    |  stg CARG1, SAVE_PC			// Any value outside of bytecode is ok.
-@@ -4302,8 +4558,17 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+@@ -4302,8 +4604,20 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
      break;
  
    case BC_JLOOP:
@@ -3509,12 +3700,15 @@ index 4ae164c6..f39d4307 100644
 +    |  lg L:RB, SAVE_L
 +    |  stg BASE, (DISPATCH_GL(jit_base))(DISPATCH)
 +    |  stg L:RB, (DISPATCH_GL(tmpbuf.L))(DISPATCH)
++    |  // Traces on s390x don't store the trace number, so use 0.
++    |  lghi TMPR1, 0
++    |  sty TMPR1, DISPATCH_GL(vmstate)(DISPATCH)
 +    |  br RD
 +    |.endif
      break;
  
    case BC_JMP:
-@@ -4323,7 +4588,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+@@ -4323,7 +4637,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
  
    case BC_FUNCF:
      |.if JIT

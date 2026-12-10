@@ -27,9 +27,10 @@ tagged ISO8859-1.
 - The JIT compiler (s390x backend, new in this port) compiles the common Lua and FFI
   operations. Traces that need something it does not support yet are aborted and the
   code runs in the interpreter, as on other platforms (`luajit -jv` shows why). Not yet
-  supported in traces: C calls with arguments on the stack or other mixes of FP and
-  integer arguments, indirect C calls through function pointers, and the sampling
-  profiler (`jit.p`).
+  supported in traces: vararg C calls with FP arguments, and `float` arguments after the
+  fourth FP argument.
+- The sampling profiler (`jit.p`, `jit.profile`) uses a timer thread on z/OS, because
+  the timer signal is not delivered while LuaJIT's machine code runs.
 - `ffi.C` finds functions that the program or its DLLs export (`dlsym()`) and the common
   C library and POSIX functions from a built-in table, because the C runtime does not
   export them. Other C runtime functions are not found by name. `ffi.load()` loads DLLs;
@@ -59,7 +60,8 @@ LuaJIT does not support s390x upstream. The port uses:
   `as -mgoff`.
 - `patches/0006-zos-jit.patch`: the JIT compiler backend for s390x (Linux and z/OS) and
   the disassembler module `jit.dis_s390x` for `luajit -jdump`. Traces call C functions
-  through the same XPLINK64 glue as the interpreter.
+  through the same XPLINK64 glue as the interpreter, with a general trampoline for
+  signatures that do not fit the ELF-style register setup of the backend.
 
 The LuaJIT sources are pinned to a commit of the v2.1 branch (`LUAJIT_COMMIT` in
 `buildenv`). The version is `2.1.<commit time>`, as in LuaJIT itself (`LUAJIT_RELVER`).

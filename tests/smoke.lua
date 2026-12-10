@@ -142,4 +142,19 @@ check("jit ffi", hot(function()
   local a = ffi.new("int[100]") for i = 0, 99 do a[i] = i end
   local s = 0 for i = 0, 99 do s = s + a[i] end return s end) == 4950)
 check("jit traces", require("jit.util").traceinfo(1) ~= nil)
+check("jit neg/u64", hot(function()
+  local s, u = 0, ffi.new("uint64_t[1]")
+  for i = 1, 300 do s = s + (-(i % 17)) u[0] = 2^63 + i * 4096 end
+  return s == -2378 and u[0] == 9223372036856004608ULL end))
+ffi.cdef[[ size_t strlen(const char *); ]]
+local strlenp = ffi.cast("size_t (*)(const char *)", ffi.C.strlen)
+check("jit ffi calls", hot(function()
+  local s, strs = 0, { "a", "abc", "abcdefgh" }
+  for i = 1, 300 do s = s + tonumber(ffi.C.strlen(strs[i % 3 + 1])) + tonumber(strlenp("xy")) end
+  return s == 1800 end))
+check("profiler", (function()
+  local prof, n = require("jit.profile"), 0
+  prof.start("i1", function() n = n + 1 end)
+  local t, x = os.clock(), 0 while os.clock() - t < 0.3 do x = x + 1 end
+  prof.stop() return n > 0 end)())
 print("done")
