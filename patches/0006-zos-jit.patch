@@ -1,0 +1,3525 @@
+diff --git a/Makefile b/Makefile
+index 2e97ed6a..9fd20590 100644
+--- a/Makefile
++++ b/Makefile
+@@ -100,7 +100,7 @@ FILES_JITLIB= bc.lua bcsave.lua dump.lua p.lua v.lua zone.lua \
+ 	      dis_x86.lua dis_x64.lua dis_arm.lua dis_arm64.lua \
+ 	      dis_arm64be.lua dis_ppc.lua dis_mips.lua dis_mipsel.lua \
+ 	      dis_mips64.lua dis_mips64el.lua \
+-	      dis_mips64r6.lua dis_mips64r6el.lua \
++	      dis_mips64r6.lua dis_mips64r6el.lua dis_s390x.lua \
+ 	      vmdef.lua
+ 
+ ifeq (,$(findstring Windows,$(OS)))
+diff --git a/dynasm/dasm_s390x.h b/dynasm/dasm_s390x.h
+index a35a02ac..6480d56a 100644
+--- a/dynasm/dasm_s390x.h
++++ b/dynasm/dasm_s390x.h
+@@ -242,6 +242,7 @@ void dasm_put(Dst_DECL, int start, ...)
+       if (p[-2] >> 12 == 0xc) { /* RIL instruction needs 32-bit immediate. */
+         ofs += 2;
+       }
++      p++;  /* Skip the unused argument word, like dasm_link/dasm_encode. */
+       pl = D->pclabels + n;
+       CKPL(pc, PC);
+     putrel:
+@@ -261,6 +262,7 @@ void dasm_put(Dst_DECL, int start, ...)
+       CKPL(lg, LG);
+       goto putlabel;
+     case DASM_LABEL_PC:
++      p++;  /* Skip the unused argument word, like dasm_link. */
+       pl = D->pclabels + n;
+       CKPL(pc, PC);
+     putlabel:
+@@ -466,6 +468,7 @@ int dasm_encode(Dst_DECL, void *buffer)
+             D->globals[ins - 10] = (void *)(base + n);
+           break;
+         case DASM_LABEL_PC:
++          p++;  /* Skip the unused argument word. */
+           break;
+         case DASM_IMM8:
+           cp[-1] |= n & 0xff;
+diff --git a/src/Makefile b/src/Makefile
+index d1beedd8..c31dcc80 100644
+--- a/src/Makefile
++++ b/src/Makefile
+@@ -493,6 +493,10 @@ endif
+ 
+ ifneq (,$(findstring LJ_TARGET_ZOS 1,$(TARGET_TESTARCH)))
+   DASM_AFLAGS+= -D ZOS
++  # Open XL defaults to the smallest enum type that fits. The code assumes
++  # int-sized enums (e.g. IRType values combined in rec_next_types()).
++  TARGET_XCFLAGS+= -fno-short-enums
++  HOST_XCFLAGS+= -fno-short-enums
+ endif
+ 
+ DASM_FLAGS= $(DASM_XFLAGS) $(DASM_AFLAGS)
+diff --git a/src/jit/dis_s390x.lua b/src/jit/dis_s390x.lua
+index 3c63033b..3addb5c3 100644
+--- a/src/jit/dis_s390x.lua
++++ b/src/jit/dis_s390x.lua
+@@ -1 +1,343 @@
+--- Not yet implemented.
++----------------------------------------------------------------------------
++-- LuaJIT s390x disassembler module.
++--
++-- Copyright (C) 2005-2026 Mike Pall. All rights reserved.
++-- Released under the MIT license. See Copyright Notice in luajit.h
++----------------------------------------------------------------------------
++-- This is a helper module used by the LuaJIT machine code dumper module.
++--
++-- It disassembles the subset of z/Architecture instructions that the
++-- s390x JIT backend emits (see lj_target_s390x.h). Unknown instructions
++-- are shown as hex data, using the instruction length from the opcode.
++------------------------------------------------------------------------------
++
++local type = type
++local sub, byte, format = string.sub, string.byte, string.format
++local concat = table.concat
++local bit = require("bit")
++local band, rshift = bit.band, bit.rshift
++
++local map_rr = {
++  [0x7] = "bcr mr",
++  [0xd] = "basr rr",
++  [0x12] = "ltr rr",
++  [0x13] = "lcr rr",
++  [0x14] = "nr rr",
++  [0x15] = "clr rr",
++  [0x16] = "or rr",
++  [0x17] = "xr rr",
++  [0x18] = "lr rr",
++  [0x19] = "cr rr",
++  [0x1a] = "ar rr",
++  [0x1b] = "sr rr",
++  [0x28] = "ldr ff",
++}
++local map_rre = {
++  [0xb252] = "msr rr",
++  [0xb304] = "ldebr ff",
++  [0xb310] = "lpdbr ff",
++  [0xb312] = "ltdbr ff",
++  [0xb313] = "lcdbr ff",
++  [0xb315] = "sqdbr ff",
++  [0xb319] = "cdbr ff",
++  [0xb31a] = "adbr ff",
++  [0xb31b] = "sdbr ff",
++  [0xb31c] = "mdbr ff",
++  [0xb31d] = "ddbr ff",
++  [0xb344] = "ledbr ff",
++  [0xb35f] = "fidbr fmf",
++  [0xb375] = "lzdr f",
++  [0xb390] = "celfbr fr",
++  [0xb391] = "cdlfbr fr",
++  [0xb394] = "cefbr fr",
++  [0xb395] = "cdfbr fr",
++  [0xb398] = "cfebr rmf",
++  [0xb399] = "cfdbr rmf",
++  [0xb3a0] = "celgbr fr",
++  [0xb3a1] = "cdlgbr fr",
++  [0xb3a4] = "cegbr fr",
++  [0xb3a5] = "cdgbr fr",
++  [0xb3a8] = "cgebr rmf",
++  [0xb3a9] = "cgdbr rmf",
++  [0xb3c1] = "ldgr fr",
++  [0xb3cd] = "lgdr rf",
++  [0xb900] = "lpgr rr",
++  [0xb902] = "ltgr rr",
++  [0xb903] = "lcgr rr",
++  [0xb904] = "lgr rr",
++  [0xb906] = "lgbr rr",
++  [0xb907] = "lghr rr",
++  [0xb908] = "agr rr",
++  [0xb909] = "sgr rr",
++  [0xb90c] = "msgr rr",
++  [0xb90f] = "lrvgr rr",
++  [0xb914] = "lgfr rr",
++  [0xb916] = "llgfr rr",
++  [0xb91c] = "msgfr rr",
++  [0xb91f] = "lrvr rr",
++  [0xb920] = "cgr rr",
++  [0xb921] = "clgr rr",
++  [0xb980] = "ngr rr",
++  [0xb981] = "ogr rr",
++  [0xb982] = "xgr rr",
++  [0xb984] = "llgcr rr",
++  [0xb985] = "llghr rr",
++  [0xb9e2] = "locgr rrm",
++  [0xb9e4] = "ngrk rrr",
++  [0xb9e6] = "ogrk rrr",
++  [0xb9e7] = "xgrk rrr",
++  [0xb9e8] = "agrk rrr",
++  [0xb9e9] = "sgrk rrr",
++  [0xb9f2] = "locr rrm",
++  [0xb9f4] = "nrk rrr",
++  [0xb9f6] = "ork rrr",
++  [0xb9f7] = "xrk rrr",
++  [0xb9f8] = "ark rrr",
++  [0xb9f9] = "srk rrr",
++}
++local map_ri = {
++  [0xa71] = "tmll ru",
++  [0xa74] = "brc mj",
++  [0xa75] = "bras rj",
++  [0xa78] = "lhi ri",
++  [0xa79] = "lghi ri",
++  [0xa7a] = "ahi ri",
++  [0xa7b] = "aghi ri",
++  [0xa7c] = "mhi ri",
++  [0xa7d] = "mghi ri",
++  [0xa7e] = "chi ri",
++  [0xa7f] = "cghi ri",
++  [0xc00] = "larl rj",
++  [0xc01] = "lgfi ri",
++  [0xc04] = "brcl mj",
++  [0xc05] = "brasl rj",
++  [0xc07] = "xilf ru",
++  [0xc08] = "iihf ru",
++  [0xc09] = "iilf ru",
++  [0xc0a] = "nihf ru",
++  [0xc0b] = "nilf ru",
++  [0xc0c] = "oihf ru",
++  [0xc0d] = "oilf ru",
++  [0xc0e] = "llihf ru",
++  [0xc0f] = "llilf ru",
++  [0xc20] = "msgfi ri",
++  [0xc21] = "msfi ri",
++  [0xc28] = "agfi ri",
++  [0xc29] = "afi ri",
++  [0xc2c] = "cgfi ri",
++  [0xc2d] = "cfi ri",
++  [0xc2e] = "clgfi ru",
++  [0xc2f] = "clfi ru",
++  [0xc48] = "lgrl rj",
++}
++local map_rx = {
++  [0x41] = "la rx",
++  [0x60] = "std fx",
++  [0x68] = "ld fx",
++}
++local map_rxy = {
++  [0xec59] = "risbgn rie",
++  [0xe302] = "ltg rx",
++  [0xe304] = "lg rx",
++  [0xe308] = "ag rx",
++  [0xe309] = "sg rx",
++  [0xe30c] = "msg rx",
++  [0xe312] = "lt rx",
++  [0xe314] = "lgf rx",
++  [0xe315] = "lgh rx",
++  [0xe316] = "llgf rx",
++  [0xe320] = "cg rx",
++  [0xe321] = "clg rx",
++  [0xe324] = "stg rx",
++  [0xe350] = "sty rx",
++  [0xe351] = "msy rx",
++  [0xe354] = "ny rx",
++  [0xe356] = "oy rx",
++  [0xe357] = "xy rx",
++  [0xe358] = "ly rx",
++  [0xe359] = "cy rx",
++  [0xe35a] = "ay rx",
++  [0xe35b] = "sy rx",
++  [0xe370] = "sthy rx",
++  [0xe371] = "lay rx",
++  [0xe372] = "stcy rx",
++  [0xe376] = "lb rx",
++  [0xe377] = "lgb rx",
++  [0xe378] = "lhy rx",
++  [0xe380] = "ng rx",
++  [0xe381] = "og rx",
++  [0xe382] = "xg rx",
++  [0xe390] = "llgc rx",
++  [0xe391] = "llgh rx",
++  [0xe394] = "llc rx",
++  [0xe395] = "llh rx",
++  [0xeb04] = "lmg rrd",
++  [0xeb0a] = "srag rrd",
++  [0xeb0c] = "srlg rrd",
++  [0xeb0d] = "sllg rrd",
++  [0xeb1c] = "rllg rrd",
++  [0xeb1d] = "rll rrd",
++  [0xeb24] = "stmg rrd",
++  [0xebdc] = "srak rrd",
++  [0xebde] = "srlk rrd",
++  [0xebdf] = "sllk rrd",
++  [0xed19] = "cdb fx",
++  [0xed1a] = "adb fx",
++  [0xed1b] = "sdb fx",
++  [0xed1c] = "mdb fx",
++  [0xed1d] = "ddb fx",
++  [0xed64] = "ley fx",
++  [0xed65] = "ldy fx",
++  [0xed66] = "stey fx",
++  [0xed67] = "stdy fx",
++}
++
++-- Extended mnemonic suffixes for branch condition masks.
++local map_cond = {
++  [0] = false, "o", "h", "nle", "l", "nhe", "lh", "ne",
++  "e", "nlh", "he", "nl", "le", "nh", "no", "",
++}
++
++local function gpr(r) return "%r"..r end
++local function fpr(r) return "%f"..r end
++
++
++-- Displacement/index/base operand.
++local function mem(d, x, b)
++  if x ~= 0 then return format("%d(%s,%s)", d, gpr(x), gpr(b)) end
++  if b ~= 0 then return format("%d(%s)", d, gpr(b)) end
++  return tostring(d)
++end
++
++local function fmtaddr(ctx, a)
++  local sym = ctx.symtab[a]
++  if sym then return format("0x%x\t->%s", a, sym) end
++  return format("0x%x", a)
++end
++
++-- Disassemble a single instruction.
++local function disass_ins(ctx)
++  local pos = ctx.pos
++  local code = ctx.code
++  local b0 = byte(code, pos+1)
++  local top = rshift(b0, 6)
++  local len = top == 0 and 2 or (top == 3 and 6 or 4)
++  local b = {}
++  for i = 1, len do b[i] = byte(code, pos+i) or 0 end
++  local addr = ctx.addr + pos
++  local name, op = nil, ""
++  local entry
++  local r1, r2 = rshift(b[2], 4), band(b[2], 15)
++  if len == 2 then
++    entry = map_rr[b0]
++  elseif len == 4 then
++    if b0 == 0xa7 then entry = map_ri[b0*16 + r2]
++    elseif b0 == 0xb2 or b0 == 0xb3 or b0 == 0xb9 then entry = map_rre[b0*256 + b[2]]
++    else entry = map_rx[b0] end
++  else
++    if b0 == 0xc0 or b0 == 0xc2 or b0 == 0xc4 then entry = map_ri[b0*16 + r2]
++    else entry = map_rxy[b0*256 + b[6]] end
++  end
++  if entry then
++    local kind
++    name, kind = entry:match("^(%S+) (%S+)$")
++    if len == 2 then
++      if kind == "mr" then
++        if r1 == 0 then name, op = "nopr", ""
++        else op = format("%d,%s", r1, gpr(r2)) end
++      elseif kind == "ff" then op = fpr(r1)..","..fpr(r2)
++      else op = gpr(r1)..","..gpr(r2) end
++    elseif len == 4 and b0 ~= 0xa7 and (b0 == 0xb2 or b0 == 0xb3 or b0 == 0xb9) then
++      local m3 = rshift(b[3], 4)
++      local x1, x2 = rshift(b[4], 4), band(b[4], 15)
++      if kind == "ff" then op = fpr(x1)..","..fpr(x2)
++      elseif kind == "fr" then op = fpr(x1)..","..gpr(x2)
++      elseif kind == "rf" then op = gpr(x1)..","..fpr(x2)
++      elseif kind == "rmf" then op = format("%s,%d,%s", gpr(x1), m3, fpr(x2))
++      elseif kind == "fmf" then op = format("%s,%d,%s", fpr(x1), m3, fpr(x2))
++      elseif kind == "f" then op = fpr(x1)
++      elseif kind == "rrr" then op = gpr(x1)..","..gpr(x2)..","..gpr(m3)
++      elseif kind == "rrm" then op = format("%s,%s,%d", gpr(x1), gpr(x2), m3)
++      else op = gpr(x1)..","..gpr(x2) end
++    elseif (len == 4 and b0 == 0xa7) or (len == 6 and (b0 == 0xc0 or b0 == 0xc2 or b0 == 0xc4)) then
++      local imm, rel
++      if len == 4 then
++        imm = b[3]*256 + b[4]; rel = imm >= 0x8000 and imm - 0x10000 or imm
++      else
++        imm = ((b[3]*256 + b[4])*256 + b[5])*256 + b[6]
++        rel = imm >= 0x80000000 and imm - 0x100000000 or imm
++      end
++      if kind == "mj" then
++        local c = map_cond[r1]
++        if c == false then name, op = "nop", fmtaddr(ctx, addr + 2*rel)
++        else
++          name = (len == 4 and "j" or "jg")..c
++          op = fmtaddr(ctx, addr + 2*rel)
++        end
++      elseif kind == "rj" then op = gpr(r1)..","..fmtaddr(ctx, addr + 2*rel)
++      elseif kind == "ru" then op = gpr(r1)..","..format("0x%x", imm)
++      else op = gpr(r1)..","..rel end
++    elseif len == 4 then  -- RX.
++      local bb, d = rshift(b[3], 4), band(b[3], 15)*256 + b[4]
++      op = (kind == "fx" and fpr(r1) or gpr(r1))..","..mem(d, r2, bb)
++    else  -- RXY, RSY.
++      local bb = rshift(b[3], 4)
++      local d = band(b[3], 15)*256 + b[4] + b[5]*4096
++      if d >= 0x80000 then d = d - 0x100000 end
++      if kind == "rie" then op = format("%s,%s,%d,%d,%d", gpr(r1), gpr(r2), b[3], b[4], b[5])
++      elseif kind == "rrd" then op = gpr(r1)..","..gpr(r2)..","..mem(d, 0, bb)
++      else op = (kind == "fx" and fpr(r1) or gpr(r1))..","..mem(d, r2, bb) end
++    end
++  else
++    name = ".long"
++    local t = {}
++    for i = 1, len do t[i] = format("%02x", b[i]) end
++    op = "0x"..concat(t)
++  end
++  local hex = ""
++  if ctx.hexdump > 0 then
++    local t = {}
++    for i = 1, len do t[i] = format("%02x", b[i]) end
++    hex = concat(t, " ")
++  end
++  ctx.out(format("%08x  %-18s%-7s %s\n", addr, hex, name, op))
++  ctx.pos = pos + len
++end
++
++-- Disassemble a block of code.
++local function disass_block(ctx, ofs, len)
++  if not ofs then ofs = 0 end
++  local stop = len and ofs+len or #ctx.code
++  ctx.pos = ofs
++  while ctx.pos < stop do disass_ins(ctx) end
++end
++
++-- Extended API: create a disassembler context. Then call ctx:disass(ofs, len).
++local function create(code, addr, out)
++  local ctx = {}
++  ctx.code = code
++  ctx.addr = addr or 0
++  ctx.out = out or io.write
++  ctx.symtab = {}
++  ctx.disass = disass_block
++  ctx.hexdump = 6
++  return ctx
++end
++
++-- Simple API: disassemble code (a string) at address and output via out.
++local function disass(code, addr, out)
++  create(code, addr, out):disass()
++end
++
++-- Return register name for RID.
++local function regname(r)
++  if r < 16 then return gpr(r) end
++  return fpr(r-16)
++end
++
++-- Public module functions.
++return {
++  create = create,
++  disass = disass,
++  regname = regname
++}
+diff --git a/src/lj_arch.h b/src/lj_arch.h
+index 4d793f13..68378775 100644
+--- a/src/lj_arch.h
++++ b/src/lj_arch.h
+@@ -497,13 +497,13 @@
+ /* On s390x, _Unwind_SetGR can only be used with call-saved registers.
+    Use %r7 as EH return register; value will be moved into %r2 by the handler.  */
+ #define LJ_TARGET_EHRETREG	7
+-#define LJ_TARGET_JUMPRANGE	32	/* +-2^32 = +-4GB (32-bit, halfword aligned) */
++#define LJ_TARGET_EHRAREG	14	/* DWARF: return address in r14. */
++#define LJ_TARGET_JUMPRANGE	31	/* +-2^31 = +-2GB (brasl/brcl reach +-4GB) */
+ #define LJ_TARGET_MASKSHIFT	1
+ #define LJ_TARGET_MASKROT	1
+ #define LJ_TARGET_UNALIGNED	1
+ #define LJ_ARCH_NUMMODE		LJ_NUMMODE_DUAL
+ #define LJ_TARGET_GC64		1
+-#define LJ_ARCH_NOJIT		1	/* NYI */
+ 
+ #else
+ #error "No target architecture defined"
+diff --git a/src/lj_asm.c b/src/lj_asm.c
+index fd4e7116..014f9542 100644
+--- a/src/lj_asm.c
++++ b/src/lj_asm.c
+@@ -94,7 +94,7 @@ typedef struct ASMState {
+   MCode *flagmcp;	/* Pending opportunity to merge flag setting ins. */
+   MCode *realign;	/* Realign loop if not NULL. */
+   MCode *mctail;	/* Tail of trace before stack adjust + jmp. */
+-#if LJ_TARGET_PPC || LJ_TARGET_ARM64
++#if LJ_TARGET_PPC || LJ_TARGET_ARM64 || LJ_TARGET_S390X
+   MCode *mcexit;	/* Pointer to exit stubs. */
+ #endif
+ 
+@@ -231,6 +231,8 @@ static Reg rset_pickrandom(ASMState *as, RegSet rs)
+ #include "lj_emit_ppc.h"
+ #elif LJ_TARGET_MIPS
+ #include "lj_emit_mips.h"
++#elif LJ_TARGET_S390X
++#include "lj_emit_s390x.h"
+ #else
+ #error "Missing instruction emitter for target CPU"
+ #endif
+@@ -794,7 +796,7 @@ static void ra_destreg(ASMState *as, IRIns *ir, Reg r)
+   }
+ }
+ 
+-#if LJ_TARGET_X86ORX64
++#if LJ_TARGET_X86ORX64 || LJ_TARGET_S390X
+ /* Propagate dest register to left reference. Emit moves as needed.
+ ** This is a required fixup step for all 2-operand machine instructions.
+ */
+@@ -844,7 +846,8 @@ static void ra_left(ASMState *as, Reg dest, IRRef lref)
+     }
+   }
+ }
+-#else
++#endif
++#if !LJ_TARGET_X86ORX64
+ /* Similar to ra_left, except we override any hints. */
+ static void ra_leftov(ASMState *as, Reg dest, IRRef lref)
+ {
+diff --git a/src/lj_asm_s390x.h b/src/lj_asm_s390x.h
+new file mode 100644
+index 00000000..16be5c69
+--- /dev/null
++++ b/src/lj_asm_s390x.h
+@@ -0,0 +1,1787 @@
++/*
++** s390x IR assembler (SSA IR -> machine code).
++** Copyright (C) 2005-2026 Mike Pall. See Copyright Notice in luajit.h
++**
++** Work in progress: integer and FP arithmetic, comparisons, stack slot
++** loads, snapshots, loops and trace exits. All other IR instructions abort
++** the trace with "NYI: cannot assemble IR instruction <op>".
++** See lj_emit_s390x.h for the conventions (high halves, condition code).
++*/
++
++/* Code address of a VM entry (on z/OS, C sees VM code entries through
++** function descriptors).
++*/
++#if LJ_ABI_XPLINK
++#define asm_vmcode(f)	((MCode *)LJ_VMCODE(f))
++#else
++#define asm_vmcode(f)	((MCode *)(void *)(f))
++#endif
++
++static LJ_NORET void asm_nyi(ASMState *as)
++{
++  setintV(&as->J->errinfo, as->curins >= REF_FIRST ? IR(as->curins)->o : 0);
++  lj_trace_err_info(as->J, LJ_TRERR_NYIIR);
++}
++
++static void asm_tvstore64(ASMState *as, Reg base, Reg xr, int32_t ofs,
++			  IRRef ref);
++static MCode *asm_insfwd(MCode *p, S390Ins ins);
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++static void asm_hiop(ASMState *as, IRIns *ir)
++{
++  /* HIOP is marked as a store because it needs its own DCE logic. */
++  int uselo = ra_used(ir-1), usehi = ra_used(ir);  /* Loword/hiword used? */
++  if (LJ_UNLIKELY(!(as->flags & JIT_F_OPT_DCE))) uselo = usehi = 1;
++  if (!usehi) return;  /* Skip unused hiword op for all remaining ops. */
++  switch ((ir-1)->o) {
++  case IR_CALLN:
++  case IR_CALLL:
++  case IR_CALLS:
++  case IR_CALLXS:
++    if (!uselo)
++      ra_allocref(as, ir->op1, RID2RSET(RID_RETLO));  /* Mark lo op as used. */
++    break;
++  default: lj_assertA(0, "bad HIOP for op %d", (ir-1)->o); break;
++  }
++}
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++
++static void asm_prof(ASMState *as, IRIns *ir)
++{
++  UNUSED(ir); asm_nyi(as);
++}
++
++
++
++
++
++
++
++
++/* Buffer header in append mode: sb->L = cur_L | (sb->L & SBUF_MASK_FLAG). */
++static void asm_bufhdr_write(ASMState *as, Reg sb)
++{
++  Reg tmp = ra_scratch(as, rset_exclude(RSET_GPR, sb));
++  emit_lso(as, S390I_STG, RID_TMP, sb, (int32_t)offsetof(SBuf, L));
++  emit_rre(as, S390I_OGR, RID_TMP, tmp);
++  emit_getgl(as, RID_TMP, cur_L);
++  emit_rre(as, S390I_NGR, tmp, RID_R0);
++  emit_ri(as, S390I_LGHI, RID_R0, SBUF_MASK_FLAG);
++  emit_lso(as, S390I_LG, tmp, sb, (int32_t)offsetof(SBuf, L));
++}
++
++
++
++
++
++
++
++
++
++
++static Reg asm_setup_call_slots(ASMState *as, IRIns *ir, const CCallInfo *ci)
++{
++  UNUSED(as); UNUSED(ir); UNUSED(ci);
++  return REGSP_HINT(RID_RET);
++}
++
++
++static void asm_mcode_fixup(MCode *mcode, MSize size)
++{
++  UNUSED(mcode); UNUSED(size);
++}
++
++
++/* -- Register allocator extensions --------------------------------------- */
++
++/* Allocate two source registers for three-operand instructions. */
++static Reg ra_alloc2(ASMState *as, IRIns *ir, RegSet allow)
++{
++  IRIns *irl = IR(ir->op1), *irr = IR(ir->op2);
++  Reg left = irl->r, right = irr->r;
++  if (ra_hasreg(left)) {
++    ra_noweak(as, left);
++    if (ra_noreg(right))
++      right = ra_alloc1(as, ir->op2, rset_exclude(allow, left));
++    else
++      ra_noweak(as, right);
++  } else if (ra_hasreg(right)) {
++    ra_noweak(as, right);
++    left = ra_alloc1(as, ir->op1, rset_exclude(allow, right));
++  } else if (ra_hashint(right)) {
++    right = ra_alloc1(as, ir->op2, allow);
++    left = ra_alloc1(as, ir->op1, rset_exclude(allow, right));
++  } else {
++    left = ra_alloc1(as, ir->op1, allow);
++    right = ra_alloc1(as, ir->op2, rset_exclude(allow, left));
++  }
++  return left | (right << 8);
++}
++
++/* -- Guard handling ------------------------------------------------------ */
++
++/* Setup all needed exit stubs, at the top of the trace's mcode area:
++**
++**   lgr r1, r14			; Return address of the exit stub.
++**   lgfi r0, traceno
++**   brasl r14, ->vm_exit_handler	; r14 = address of exit stub 0.
++**   bras r14, <lgr			; Exit stub 0 (4 bytes).
++**   bras r14, <lgr			; Exit stub 1, ...
++*/
++#define EXITSTUB_HEAD	8	/* Halfwords before exit stub 0. */
++
++static void asm_exitstub_setup(ASMState *as, ExitNo nexits)
++{
++  ExitNo i;
++  MCode *mxp = as->mctop, *head;
++  if (mxp - (2*nexits + EXITSTUB_HEAD + MCLIM_REDZONE) < as->mclim)
++    asm_mclimit(as);
++  head = mxp - 2*nexits - EXITSTUB_HEAD;
++  for (i = nexits-1; (int32_t)i >= 0; i--) {
++    mxp -= 2;
++    mxp[0] = (MCode)(S390I_BRAS >> 32) | (RID_LR << 4);
++    mxp[1] = (MCode)(head - mxp);
++  }
++  as->mcexit = mxp;
++  as->mcp = mxp;
++  emit_ril(as, S390I_BRASL, RID_LR,
++	   emit_reldist(as, asm_vmcode(lj_vm_exit_handler), 3));
++  emit_ril(as, S390I_LGFI, RID_R0, (int32_t)as->T->traceno);
++  emit_rre(as, S390I_LGR, RID_TMP, RID_LR);
++  lj_assertA(as->mcp == head, "bad exit stub head");
++  as->mctop = head;
++}
++
++static MCode *asm_exitstub_addr(ASMState *as, ExitNo exitno)
++{
++  /* Keep this in-sync with exitstub_trace_addr(). */
++  return as->mcexit + 2*exitno;
++}
++
++/* Emit conditional branch to exit for guard. Mask = exit condition. */
++static void asm_guardcc(ASMState *as, uint32_t mask)
++{
++  MCode *target = asm_exitstub_addr(as, as->snapno);
++  MCode *p = as->mcp;
++  if (LJ_UNLIKELY(p == as->invmcp) && mask != S390CC_ALWAYS) {
++    /* Last guard before the loop branch: invert it. The reserved final
++    ** branch goes to the exit, the guard branches back to the loop start
++    ** (patched by asm_loop_fixup()).
++    */
++    as->loopinv = 1;
++    asm_insfwd(p, S390I_BRCL | S390F_RR1(S390CC_ALWAYS) |
++		  S390F_I32((int32_t)(target - p)));
++    emit_ril(as, S390I_BRCL, (Reg)(mask ^ 15), 0);
++    return;
++  }
++  emit_branch(as, mask, target);
++}
++
++/* -- Arithmetic and logic operations ------------------------------------- */
++
++/* Constant operand of an integer instruction, if it fits 32 bits. */
++static int asm_isk32(ASMState *as, IRRef ref, int32_t *k)
++{
++  if (irref_isk(ref)) {
++    IRIns *ir = IR(ref);
++    if (ir->o == IR_KINT) {
++      *k = ir->i;
++      return 1;
++    } else if (ir->o == IR_KINT64 || ir->o == IR_KNULL) {
++      int64_t k64 = (int64_t)get_k64val(as, ref);
++      if (k64 == (int64_t)(int32_t)k64) {
++	*k = (int32_t)k64;
++	return 1;
++      }
++    }
++  }
++  return 0;
++}
++
++/* Does a 32 bit operand of a 64 bit operation need a zero extension? The
++** high half of a 32 bit value is undefined (other targets rely on 32 bit
++** operations zeroing it, e.g. for i64 SUB BASE, int).
++*/
++#define asm_needext(as, is64, ref) \
++  ((is64) && !irref_isk(ref) && !irt_is64(IR(ref)->t))
++
++/* Integer add/sub: dest = left op right/k. Sets the condition code
++** (CC 3 on overflow), so the overflow check is a guard on S390CC_O.
++*/
++static void asm_intaddsub(ASMState *as, IRIns *ir, int sub, int ov)
++{
++  int is64 = irt_is64(ir->t);
++  Reg dest;
++  int32_t k;
++  if (ov) asm_guardcc(as, S390CC_O);
++  dest = ra_dest(as, ir, RSET_GPR);
++  if (asm_isk32(as, ir->op2, &k) && !(sub && k == INT32_MIN)) {
++    if (sub) k = -k;
++    if (checki16(k))
++      emit_ri(as, is64 ? S390I_AGHI : S390I_AHI, dest, k);
++    else
++      emit_ril(as, is64 ? S390I_AGFI : S390I_AFI, dest, k);
++    if (asm_needext(as, is64, ir->op1))
++      emit_rre(as, S390I_LLGFR, dest, ra_alloc1(as, ir->op1, RSET_GPR));
++    else
++      ra_left(as, dest, ir->op1);
++  } else {
++    Reg left, right;
++    int lext = asm_needext(as, is64, ir->op1);
++    int rext = asm_needext(as, is64, ir->op2);
++    S390Ins ins = sub ? (is64 ? S390I_SGRK : S390I_SRK) :
++			(is64 ? S390I_AGRK : S390I_ARK);
++    right = ra_alloc2(as, ir, RSET_GPR);
++    left = right & 255; right >>= 8;
++    emit_rrf(as, ins, dest, lext ? RID_TMP : left, rext ? RID_R0 : right);
++    if (lext) emit_rre(as, S390I_LLGFR, RID_TMP, left);
++    if (rext) emit_rre(as, S390I_LLGFR, RID_R0, right);
++  }
++}
++
++/* FP arithmetic: dest = dest op right (two operands). */
++static void asm_fparith(ASMState *as, IRIns *ir, S390Ins ins)
++{
++  Reg dest = ra_dest(as, ir, RSET_FPR);
++  Reg right = ra_alloc1(as, ir->op2, rset_exclude(RSET_FPR, dest));
++  emit_rre(as, ins, dest, right);
++  ra_left(as, dest, ir->op1);
++}
++
++static void asm_add(ASMState *as, IRIns *ir)
++{
++  if (irt_isnum(ir->t))
++    asm_fparith(as, ir, S390I_ADBR);
++  else
++    asm_intaddsub(as, ir, 0, 0);
++}
++
++static void asm_sub(ASMState *as, IRIns *ir)
++{
++  if (irt_isnum(ir->t))
++    asm_fparith(as, ir, S390I_SDBR);
++  else
++    asm_intaddsub(as, ir, 1, 0);
++}
++
++static void asm_addov(ASMState *as, IRIns *ir)
++{
++  asm_intaddsub(as, ir, 0, 1);
++}
++
++static void asm_subov(ASMState *as, IRIns *ir)
++{
++  asm_intaddsub(as, ir, 1, 1);
++}
++
++static void asm_mul(ASMState *as, IRIns *ir)
++{
++  if (irt_isnum(ir->t)) {
++    asm_fparith(as, ir, S390I_MDBR);
++  } else {
++    /* MSR/MSGR do not set the condition code. */
++    Reg dest = ra_dest(as, ir, RSET_GPR);
++    Reg right = ra_alloc1(as, ir->op2, rset_exclude(RSET_GPR, dest));
++    emit_rre(as, irt_is64(ir->t) ? S390I_MSGR : S390I_MSR, dest, right);
++    ra_left(as, dest, ir->op1);
++  }
++}
++
++static void asm_fpdiv(ASMState *as, IRIns *ir)
++{
++  asm_fparith(as, ir, S390I_DDBR);
++}
++
++static void asm_neg(ASMState *as, IRIns *ir)
++{
++  if (irt_isnum(ir->t)) {
++    Reg dest = ra_dest(as, ir, RSET_FPR);
++    Reg left = ra_alloc1(as, ir->op1, RSET_FPR);
++    emit_rre(as, S390I_LCDBR, dest, left);
++  } else {
++    asm_nyi(as);
++  }
++}
++
++/* -- Misc arithmetic ----------------------------------------------------- */
++
++static void asm_abs(ASMState *as, IRIns *ir)
++{
++  Reg dest = ra_dest(as, ir, RSET_FPR);
++  emit_rre(as, S390I_LPDBR, dest, ra_alloc1(as, ir->op1, RSET_FPR));
++}
++
++/* MIN/MAX: dest = left; if (left > right (min) / left < right (max))
++** dest = right. Same NaN behaviour as math.min/max in the interpreter:
++** an unordered compare keeps the left operand.
++*/
++static void asm_min_max(ASMState *as, IRIns *ir, uint32_t cc)
++{
++  if (irt_isnum(ir->t)) {
++    Reg dest = ra_dest(as, ir, RSET_FPR);
++    Reg right = ra_alloc1(as, ir->op2, rset_exclude(RSET_FPR, dest));
++    MCLabel l_end = emit_label(as);
++    emit_rr(as, S390I_LDR, dest, right);
++    emit_branch(as, cc ^ 15, l_end);
++    emit_rre(as, S390I_CDBR, dest, right);
++    ra_left(as, dest, ir->op1);
++  } else {
++    Reg dest = ra_dest(as, ir, RSET_GPR);
++    Reg right = ra_alloc1(as, ir->op2, rset_exclude(RSET_GPR, dest));
++    emit_rrfm(as, S390I_LOCR, dest, cc, right);
++    emit_rr(as, S390I_CR, dest, right);
++    ra_left(as, dest, ir->op1);
++  }
++}
++
++#define asm_min(as, ir)		asm_min_max(as, ir, S390CC_H)
++#define asm_max(as, ir)		asm_min_max(as, ir, S390CC_L)
++
++/* TOBIT: add 2^52+2^51 and take the low word of the result. */
++static void asm_tobit(ASMState *as, IRIns *ir)
++{
++  RegSet allow = RSET_FPR;
++  Reg dest = ra_dest(as, ir, RSET_GPR);
++  Reg left = ra_alloc1(as, ir->op1, allow);
++  Reg right = ra_alloc1(as, ir->op2, rset_clear(allow, left));
++  Reg tmp = ra_scratch(as, rset_clear(allow, right));
++  emit_rre(as, S390I_LGDR, dest, tmp);
++  emit_rre(as, S390I_ADBR, tmp, right);
++  emit_rr(as, S390I_LDR, tmp, left);
++}
++
++/* String to number conversion: call lj_strscan_num(str, &tv). */
++static void asm_strto(ASMState *as, IRIns *ir)
++{
++  const CCallInfo *ci = &lj_ir_callinfo[IRCALL_lj_strscan_num];
++  IRRef args[2];
++  Reg dest = 0, tmp;
++  int destused = ra_used(ir);
++  int32_t ofs = SPOFS_TMP;
++  ra_evictset(as, RSET_SCRATCH);
++  if (destused) {
++    if (ra_hasspill(ir->s)) {
++      ofs = sps_scale(ir->s);
++      destused = 0;
++      if (ra_hasreg(ir->r)) {
++	ra_free(as, ir->r);
++	ra_modified(as, ir->r);
++	emit_spload(as, ir, ir->r, ofs);
++      }
++    } else {
++      dest = ra_dest(as, ir, RSET_FPR);
++    }
++  }
++  if (destused)
++    emit_lso(as, S390I_LDY, dest, RID_SP, ofs);
++  asm_guardcc(as, S390CC_E);  /* Exit if the string is not a number. */
++  emit_rr(as, S390I_LTR, RID_RET, RID_RET);
++  args[0] = ir->op1;      /* GCstr *str */
++  args[1] = ASMREF_TMP1;  /* TValue *n  */
++  asm_gencall(as, ci, args);
++  tmp = ra_releasetmp(as, ASMREF_TMP1);
++  emit_lso(as, S390I_LAY, tmp, RID_SP, ofs);
++}
++
++/* Get pointer to TValue. */
++static void asm_tvptr(ASMState *as, Reg dest, IRRef ref, MSize mode)
++{
++  if ((mode & IRTMPREF_IN1)) {
++    IRIns *ir = IR(ref);
++    if (irt_isnum(ir->t)) {
++      if (irref_isk(ref) && !(mode & IRTMPREF_OUT1)) {
++	/* Use the number constant itself as a TValue. */
++	ra_allockreg(as, i64ptr(ir_knum(ir)), dest);
++	return;
++      }
++      emit_lso(as, S390I_STDY, ra_alloc1(as, ref, RSET_FPR), dest, 0);
++    } else {
++      asm_tvstore64(as, dest, 0, 0, ref);
++    }
++  }
++  /* g->tmptv holds the TValue(s). */
++  emit_lso(as, S390I_LAY, dest, RID_DISPATCH,
++	   dispofs(as, &J2G(as->J)->tmptv));
++}
++
++/* STRREF: dest = str + sizeof(GCstr) + ofs. The offset is a non-negative
++** int with an undefined high half.
++*/
++static void asm_strref(ASMState *as, IRIns *ir)
++{
++  RegSet allow = RSET_GPR;
++  Reg dest = ra_dest(as, ir, allow);
++  Reg base = ra_alloc1(as, ir->op1, allow);
++  IRIns *irr = IR(ir->op2);
++  int32_t ofs = sizeof(GCstr);
++  rset_clear(allow, base);
++  if (irref_isk(ir->op2) && checkd20(ofs + irr->i)) {
++    emit_lso(as, S390I_LAY, dest, base, ofs + irr->i);
++  } else {
++    emit_rxy(as, S390I_LAY, dest, RID_TMP, base, ofs);
++    emit_rre(as, S390I_LLGFR, RID_TMP, ra_alloc1(as, ir->op2, allow));
++  }
++}
++
++/* -- Bit operations ------------------------------------------------------ */
++
++/* and/or/xor: three-operand register form, or a 32 bit immediate. */
++static void asm_bitop(ASMState *as, IRIns *ir, S390Ins rk, S390Ins rgk,
++		      S390Ins ik)
++{
++  Reg dest = ra_dest(as, ir, RSET_GPR);
++  int32_t k;
++  if (!irt_is64(ir->t) && asm_isk32(as, ir->op2, &k)) {
++    emit_ril(as, ik, dest, k);
++    ra_left(as, dest, ir->op1);
++  } else {
++    Reg left, right = ra_alloc2(as, ir, RSET_GPR);
++    left = right & 255; right >>= 8;
++    emit_rrf(as, irt_is64(ir->t) ? rgk : rk, dest, left, right);
++  }
++}
++
++static void asm_band(ASMState *as, IRIns *ir)
++{
++  asm_bitop(as, ir, S390I_NRK, S390I_NGRK, S390I_NILF);
++}
++
++static void asm_bor(ASMState *as, IRIns *ir)
++{
++  asm_bitop(as, ir, S390I_ORK, S390I_OGRK, S390I_OILF);
++}
++
++static void asm_bxor(ASMState *as, IRIns *ir)
++{
++  asm_bitop(as, ir, S390I_XRK, S390I_XGRK, S390I_XILF);
++}
++
++static void asm_bnot(ASMState *as, IRIns *ir)
++{
++  Reg dest = ra_dest(as, ir, RSET_GPR);
++  if (irt_is64(ir->t)) {
++    Reg left = ra_alloc1(as, ir->op1, RSET_GPR);
++    emit_rrf(as, S390I_XGRK, dest, left, RID_TMP);
++    emit_ri(as, S390I_LGHI, RID_TMP, -1);
++  } else {
++    emit_ril(as, S390I_XILF, dest, -1);
++    ra_left(as, dest, ir->op1);
++  }
++}
++
++static void asm_bswap(ASMState *as, IRIns *ir)
++{
++  Reg dest = ra_dest(as, ir, RSET_GPR);
++  Reg left = ra_alloc1(as, ir->op1, RSET_GPR);
++  emit_rre(as, irt_is64(ir->t) ? S390I_LRVGR : S390I_LRVR, dest, left);
++}
++
++/* Shifts and rotates: op dest, src, count. The hardware uses 6 bits of the
++** count; 32 bit shifts must mask it to 5 bits (rotates need not).
++*/
++static void asm_bitshift(ASMState *as, IRIns *ir, S390Ins ins32,
++			 S390Ins ins64, int rotr)
++{
++  int is64 = irt_is64(ir->t);
++  Reg dest = ra_dest(as, ir, RSET_GPR);
++  Reg left = ra_alloc1(as, ir->op1, RSET_GPR);
++  S390Ins ins = is64 ? ins64 : ins32;
++  if (irref_isk(ir->op2)) {
++    int32_t sh = IR(ir->op2)->i & (is64 ? 63 : 31);
++    if (rotr) sh = (is64 ? 64 : 32) - sh;
++    emit_rsy(as, ins, dest, left, 0, sh);
++  } else {
++    Reg right = ra_alloc1(as, ir->op2, rset_exclude(RSET_GPR, left));
++    if (rotr) {
++      emit_rsy(as, ins, dest, left, RID_TMP, 0);
++      emit_rr(as, S390I_LCR, RID_TMP, right);
++    } else if (!is64 && ins != S390I_RLL) {
++      emit_rsy(as, ins, dest, left, RID_TMP, 0);
++      emit_ril(as, S390I_NILF, RID_TMP, 31);
++      emit_rr(as, S390I_LR, RID_TMP, right);
++    } else {
++      emit_rsy(as, ins, dest, left, right, 0);
++    }
++  }
++}
++
++static void asm_bshl(ASMState *as, IRIns *ir)
++{
++  asm_bitshift(as, ir, S390I_SLLK, S390I_SLLG, 0);
++}
++
++static void asm_bshr(ASMState *as, IRIns *ir)
++{
++  asm_bitshift(as, ir, S390I_SRLK, S390I_SRLG, 0);
++}
++
++static void asm_bsar(ASMState *as, IRIns *ir)
++{
++  asm_bitshift(as, ir, S390I_SRAK, S390I_SRAG, 0);
++}
++
++static void asm_brol(ASMState *as, IRIns *ir)
++{
++  asm_bitshift(as, ir, S390I_RLL, S390I_RLLG, 0);
++}
++
++static void asm_bror(ASMState *as, IRIns *ir)
++{
++  asm_bitshift(as, ir, S390I_RLL, S390I_RLLG, 1);
++}
++
++/* Integer multiply with overflow check: 64 bit product of the sign-extended
++** operands (in r1), exit unless it fits 32 bits.
++*/
++static void asm_mulov(ASMState *as, IRIns *ir)
++{
++  Reg dest, left, right;
++  asm_guardcc(as, S390CC_NE);
++  dest = ra_dest(as, ir, RSET_GPR);
++  right = ra_alloc2(as, ir, RSET_GPR);
++  left = right & 255; right >>= 8;
++  emit_rre(as, S390I_CGR, dest, RID_TMP);
++  emit_rre(as, S390I_LGFR, dest, RID_TMP);
++  emit_rre(as, S390I_MSGFR, RID_TMP, right);
++  emit_rre(as, S390I_LGFR, RID_TMP, left);
++}
++
++/* -- FP math ------------------------------------------------------------- */
++
++static void asm_fpmath(ASMState *as, IRIns *ir)
++{
++  IRFPMathOp fpm = (IRFPMathOp)ir->op2;
++  if (fpm == IRFPM_SQRT || fpm <= IRFPM_TRUNC) {
++    Reg dest = ra_dest(as, ir, RSET_FPR);
++    Reg left = ra_alloc1(as, ir->op1, RSET_FPR);
++    if (fpm == IRFPM_SQRT)
++      emit_rre(as, S390I_SQDBR, dest, left);
++    else  /* Round toward -inf (7), +inf (6) or 0 (5). */
++      emit_rrfm(as, S390I_FIDBR, dest,
++		fpm == IRFPM_FLOOR ? 7 : fpm == IRFPM_CEIL ? 6 : 5, left);
++  } else {
++    asm_callid(as, ir, IRCALL_lj_vm_floor + fpm);
++  }
++}
++
++/* -- Calls --------------------------------------------------------------- */
++
++/* Generate a call to a C function.
++**
++** Linux: ELF ABI, integer args in r2-r6, FP args in f0/f2/f4/f6.
++** z/OS: through the VM trampolines (like the interpreter's own C calls):
++** lj_vm_xpcall for up to 5 integer/pointer args (r2-r6), lj_vm_xpcall_f
++** if the FP args come first (XPLINK passes them in f0/f2/f4/f6 and they
++** use argument slots, so a following integer arg is in r2 only after one
++** FP arg). r1 = function descriptor. Other signatures are NYI.
++** Stack arguments are NYI.
++*/
++static void asm_gencall(ASMState *as, const CCallInfo *ci, IRRef *args)
++{
++  uint32_t n, nargs = CCI_XNARGS(ci);
++  Reg gpr, fpr = REGARG_FIRSTFPR;
++#if LJ_ABI_XPLINK
++  /* XPLINK passes FP args in f0/f2/f4/f6, but each arg also takes a slot:
++  ** int args go to r1-r3 or the arg area by their position. The ELF-style
++  ** setup below (ints in r2-r6) maps to this if all FP args come after the
++  ** int args (lj_vm_xpcall), or if one FP arg is followed by at most two
++  ** int args (lj_vm_xpcall_f: r2, r3 stay).
++  */
++  uint32_t nfp = 0, nint = 0, fpfirst = 0;
++  int fplast = 1;
++  for (n = 0; n < nargs; n++) {
++    if (args[n] && irt_isfp(IR(args[n])->t)) {
++      if (!nint) fpfirst++;
++      nfp++;
++    } else {
++      if (nfp) fplast = 0;
++      nint++;
++    }
++  }
++  if (!(fplast || (nfp == 1 && fpfirst == 1 && nint <= 2)) ||
++      (nfp && (ci->flags & CCI_VARARG)))  /* Vararg FP args go in GPRs. */
++    asm_nyi(as);  /* NYI: XPLINK argument slots for this signature. */
++  fpfirst = !fplast;
++  if (ci == &lj_ir_callinfo[IRCALL_lj_vm_next]) {  /* VM code, ELF conv. */
++    emit_call(as, (ASMFunction)(void *)asm_vmcode(lj_vm_next));
++  } else if (ci->func || nfp) {
++    emit_ril(as, S390I_BRASL, RID_LR,
++	     emit_reldist(as, fpfirst ? asm_vmcode(lj_vm_xpcall_f) :
++				       asm_vmcode(lj_vm_xpcall), 3));
++    if (ci->func)
++      emit_loadu64(as, RID_R1, (uint64_t)(uintptr_t)ci->func);
++  }
++#else
++  if (ci->func)
++    emit_call(as, ci->func);
++#endif
++  /* Block free arg regs. r6 is callee-saved, so it may hold a live value
++  ** (asm_setupresult() evicts it for calls that need it).
++  */
++  for (gpr = REGARG_FIRSTGPR; gpr <= REGARG_LASTGPR; gpr++)
++    if (rset_test(as->freeset, gpr))
++      as->cost[gpr] = REGCOST(~0u, ASMREF_L);
++  gpr = REGARG_FIRSTGPR;
++  for (n = 0; n < nargs; n++) { /* Setup args. */
++    IRRef ref = args[n];
++    if (ref) {
++      IRIns *ir = IR(ref);
++      if (irt_isfp(ir->t)) {
++	if (fpr > REGARG_LASTFPR || irt_isfloat(ir->t))
++	  asm_nyi(as);  /* NYI: stack args, float args. */
++	lj_assertA(rset_test(as->freeset, fpr),
++		   "reg %d not free", fpr);  /* Must have been evicted. */
++	ra_leftov(as, fpr, ref);
++	fpr += 2;  /* f0, f2, f4, f6. */
++      } else {
++	if (gpr > REGARG_LASTGPR)
++	  asm_nyi(as);  /* NYI: stack args. */
++	lj_assertA(rset_test(as->freeset, gpr),
++		   "reg %d not free", gpr);  /* Must have been evicted. */
++	/* The ABI wants 32 bit args extended to 64 bits by the caller. */
++	if (!irt_is64(ir->t) && !irref_isk(ref))
++	  emit_rre(as, irt_isu32(ir->t) ? S390I_LLGFR : S390I_LGFR, gpr, gpr);
++	ra_leftov(as, gpr, ref);
++	gpr++;
++      }
++    }
++  }
++}
++
++/* Setup result reg/sp for call. Evict scratch regs. */
++static void asm_setupresult(ASMState *as, IRIns *ir, const CCallInfo *ci)
++{
++  RegSet drop = RSET_SCRATCH;
++  if (CCI_XNARGS(ci) >= REGARG_NUMGPR)
++    rset_set(drop, RID_R6);  /* Callee-saved, but the 5th arg reg. */
++  int hiop = ((ir+1)->o == IR_HIOP && !irt_isnil((ir+1)->t));
++  if (ra_hasreg(ir->r))
++    rset_clear(drop, ir->r); /* Dest reg handled below. */
++  if (hiop && ra_hasreg((ir+1)->r))
++    rset_clear(drop, (ir+1)->r);  /* Dest reg handled below. */
++  ra_evictset(as, drop); /* Evictions must be performed first. */
++  if (ra_used(ir)) {
++    lj_assertA(!irt_ispri(ir->t), "PRI dest");
++    if (irt_isfp(ir->t)) {
++      if (ci->flags & CCI_CASTU64) {
++	Reg dest = ra_dest(as, ir, RSET_FPR);
++	emit_rre(as, S390I_LDGR, dest, RID_RET);
++      } else {
++	ra_destreg(as, ir, RID_FPRET);
++      }
++    } else if (hiop) {
++      ra_destpair(as, ir);
++    } else {
++      ra_destreg(as, ir, RID_RET);
++    }
++  }
++}
++
++static void asm_callx(ASMState *as, IRIns *ir)
++{
++  IRRef args[CCI_NARGS_MAX*2];
++  CCallInfo ci;
++  IRRef func;
++  IRIns *irf;
++  ci.flags = asm_callx_flags(as, ir);
++  asm_collectargs(as, ir, &ci, args);
++  asm_setupresult(as, ir, &ci);
++  func = ir->op2; irf = IR(func);
++  if (irf->o == IR_CARG) { func = irf->op1; irf = IR(func); }
++  if (irref_isk(func)) {  /* Call to constant address. */
++    ci.func = (ASMFunction)(ir_k64(irf)->u64);
++  } else {  /* Need a non-argument register for indirect calls. */
++#if LJ_ABI_XPLINK
++    asm_nyi(as);  /* NYI: indirect calls through a function descriptor. */
++#else
++    Reg freg = ra_alloc1(as, func, RSET_RANGE(RID_R7, RID_R13+1)-RSET_FIXED);
++    emit_rr(as, S390I_BASR, RID_LR, freg);
++    ci.func = (ASMFunction)(void *)0;
++#endif
++  }
++  asm_gencall(as, &ci, args);
++}
++
++/* -- GC handling --------------------------------------------------------- */
++
++/* Check GC threshold and do one or more GC steps. */
++static void asm_gc_check(ASMState *as)
++{
++  const CCallInfo *ci = &lj_ir_callinfo[IRCALL_lj_gc_step_jit];
++  IRRef args[2];
++  MCLabel l_end;
++  Reg tmp2;
++  ra_evictset(as, RSET_SCRATCH);
++  l_end = emit_label(as);
++  /* Exit trace if in GCSatomic or GCSfinalize. Avoids syncing GC objects. */
++  asm_guardcc(as, S390CC_NE);  /* Assumes asm_snap_prep() is done. */
++  emit_rr(as, S390I_LTR, RID_RET, RID_RET);
++  args[0] = ASMREF_TMP1;  /* global_State *g */
++  args[1] = ASMREF_TMP2;  /* MSize steps     */
++  asm_gencall(as, ci, args);
++  emit_lso(as, S390I_LAY, ra_releasetmp(as, ASMREF_TMP1), RID_DISPATCH,
++	   GG_DISP2G);
++  tmp2 = ra_releasetmp(as, ASMREF_TMP2);
++  emit_loadi(as, tmp2, as->gcsteps);
++  /* Jump around GC step if GC total <= GC threshold. */
++  emit_branch(as, S390CC_LE, l_end);
++  emit_lso(as, S390I_CLG, RID_TMP, RID_DISPATCH,
++	   dispofs(as, &J2G(as->J)->gc.threshold));
++  emit_getgl(as, RID_TMP, gc.total);
++  as->gcsteps = 0;
++  checkmclim(as);
++}
++
++/* Write barrier for table stores. */
++static void asm_tbar(ASMState *as, IRIns *ir)
++{
++  Reg tab = ra_alloc1(as, ir->op1, RSET_GPR);
++  Reg link = ra_scratch(as, rset_exclude(RSET_GPR, tab));
++  Reg mark = RID_TMP;
++  MCLabel l_end = emit_label(as);
++  emit_lso(as, S390I_STG, link, tab, (int32_t)offsetof(GCtab, gclist));
++  emit_lso(as, S390I_STCY, mark, tab, (int32_t)offsetof(GCtab, marked));
++  emit_setgl(as, tab, gc.grayagain);
++  emit_ril(as, S390I_NILF, mark, ~LJ_GC_BLACK);
++  emit_getgl(as, link, gc.grayagain);
++  emit_branch(as, S390CC_E, l_end);  /* Skip if not black. */
++  emit_ri(as, S390I_TMLL, mark, LJ_GC_BLACK);
++  emit_lso(as, S390I_LLGC, mark, tab, (int32_t)offsetof(GCtab, marked));
++}
++
++/* Write barrier for closed upvalues. */
++static void asm_obar(ASMState *as, IRIns *ir)
++{
++  const CCallInfo *ci = &lj_ir_callinfo[IRCALL_lj_gc_barrieruv];
++  IRRef args[2];
++  MCLabel l_end;
++  RegSet allow = RSET_GPR;
++  Reg obj, val, tmp;
++  /* No need for other object barriers (yet). */
++  lj_assertA(IR(ir->op1)->o == IR_UREFC, "bad OBAR type");
++  ra_evictset(as, RSET_SCRATCH);
++  l_end = emit_label(as);
++  args[0] = ASMREF_TMP1;  /* global_State *g */
++  args[1] = ir->op1;      /* TValue *tv      */
++  asm_gencall(as, ci, args);
++  emit_lso(as, S390I_LAY, ra_releasetmp(as, ASMREF_TMP1), RID_DISPATCH,
++	   GG_DISP2G);
++  obj = IR(ir->op1)->r;
++  tmp = ra_scratch(as, rset_exclude(allow, obj));
++  emit_branch(as, S390CC_E, l_end);  /* Skip if upvalue is not black. */
++  emit_ri(as, S390I_TMLL, tmp, LJ_GC_BLACK);
++  emit_branch(as, S390CC_E, l_end);  /* Skip if value is not white. */
++  emit_ri(as, S390I_TMLL, RID_TMP, LJ_GC_WHITES);
++  val = ra_alloc1(as, ir->op2, rset_exclude(RSET_GPR, obj));
++  emit_lso(as, S390I_LLGC, tmp, obj,
++	   (int32_t)offsetof(GCupval, marked)-(int32_t)offsetof(GCupval, tv));
++  emit_lso(as, S390I_LLGC, RID_TMP, val, (int32_t)offsetof(GChead, marked));
++}
++
++/* -- Comparisons --------------------------------------------------------- */
++
++/* Exit masks for IR_LT ... IR_ABC (the guard exits if the comparison is
++** false). Integer: CC 0 equal, 1 low, 2 high. FP: CC 3 unordered.
++*/
++static const uint8_t asm_compmap_int[IR_ABC-IR_LT+1] = {
++  /* LT GE LE GT */  S390CC_HE, S390CC_L, S390CC_H, S390CC_LE,
++  /* ULT UGE ULE UGT */  S390CC_HE, S390CC_L, S390CC_H, S390CC_LE,
++  /* EQ NE */  S390CC_NE, S390CC_E,
++  /* ABC */  S390CC_LE
++};
++static const uint8_t asm_compmap_fp[IR_ABC-IR_LT+1] = {
++  /* LT GE LE GT: exit also if unordered. */
++  S390CC_HE|S390CC_O, S390CC_L|S390CC_O, S390CC_H|S390CC_O, S390CC_LE|S390CC_O,
++  /* ULT UGE ULE UGT: unordered or ... */
++  S390CC_HE, S390CC_L, S390CC_H, S390CC_LE,
++  /* EQ NE */  S390CC_NE, S390CC_E,
++  /* ABC */  0
++};
++
++static void asm_comp(ASMState *as, IRIns *ir)
++{
++  uint32_t idx = (uint32_t)(ir->o - IR_LT);
++  lj_assertA(irt_isguard(ir->t), "unguarded comparison");
++  if (irt_isnum(IR(ir->op1)->t)) {
++    Reg left, right;
++    asm_guardcc(as, asm_compmap_fp[idx]);
++    right = ra_alloc2(as, ir, RSET_FPR);
++    left = right & 255; right >>= 8;
++    emit_rre(as, S390I_CDBR, left, right);
++  } else {
++    IRType1 t = IR(ir->op1)->t;
++    int is64 = irt_is64(t);
++    int uns = (ir->o >= IR_ULT && ir->o <= IR_UGT) || ir->o == IR_ABC;
++    int32_t k;
++    asm_guardcc(as, asm_compmap_int[idx]);
++    if (asm_isk32(as, ir->op2, &k) && (!uns || k >= 0)) {
++      Reg left = ra_alloc1(as, ir->op1, RSET_GPR);
++      if (uns)
++	emit_ril(as, is64 ? S390I_CLGFI : S390I_CLFI, left, k);
++      else if (checki16(k))
++	emit_ri(as, is64 ? S390I_CGHI : S390I_CHI, left, k);
++      else
++	emit_ril(as, is64 ? S390I_CGFI : S390I_CFI, left, k);
++    } else {
++      /* Zero-extend 32 bit operands of 64 bit compares (asm_needext()). */
++      int lext = asm_needext(as, is64, ir->op1);
++      int rext = asm_needext(as, is64, ir->op2);
++      Reg left, right = ra_alloc2(as, ir, RSET_GPR);
++      Reg l, r;
++      left = right & 255; right >>= 8;
++      l = lext ? RID_TMP : left;
++      r = rext ? RID_R0 : right;
++      if (uns && is64)
++	emit_rre(as, S390I_CLGR, l, r);
++      else if (uns)
++	emit_rr(as, S390I_CLR, l, r);
++      else if (is64)
++	emit_rre(as, S390I_CGR, l, r);
++      else
++	emit_rr(as, S390I_CR, l, r);
++      if (lext) emit_rre(as, S390I_LLGFR, RID_TMP, left);
++      if (rext) emit_rre(as, S390I_LLGFR, RID_R0, right);
++    }
++  }
++}
++
++static void asm_equal(ASMState *as, IRIns *ir)
++{
++  asm_comp(as, ir);
++}
++
++/* -- Loads --------------------------------------------------------------- */
++
++
++/* Type check of the TValue at ofs(base): exit unless it has type t.
++** With LJ_GC64 a TValue holds the type in its 17 high bits; on big-endian
++** the high word is at the TValue address and the low word at +4.
++*/
++static void asm_typecheck(ASMState *as, IRType1 t, Reg tmp, Reg base,
++			  Reg xr, int32_t ofs)
++{
++  if (irt_isnum(t)) {
++    asm_guardcc(as, S390CC_HE);  /* Exit if hi >= LJ_TISNUM << 15. */
++    emit_ril(as, S390I_CLFI, tmp, (int32_t)((uint32_t)LJ_TISNUM << 15));
++  } else if (irt_isinteger(t)) {
++    asm_guardcc(as, S390CC_NE);
++    emit_ril(as, S390I_CFI, tmp, (int32_t)((uint32_t)LJ_TISNUM << 15));
++  } else if (irt_ispri(t)) {
++    asm_guardcc(as, S390CC_NE);
++    emit_ril(as, S390I_CFI, tmp,
++	     (int32_t)(((uint32_t)irt_toitype(t) << 15) | 0x7fff));
++  } else {
++    asm_guardcc(as, S390CC_NE);
++    emit_ri(as, S390I_CHI, tmp, (int32_t)irt_toitype(t));
++    emit_rsy(as, S390I_SRAK, tmp, tmp, 0, 15);
++  }
++  emit_rxy(as, S390I_LY, tmp, xr, base, ofs);  /* High word: type. */
++}
++
++/* Load the value of the TValue at ofs(base) with type t. */
++static void asm_tvload(ASMState *as, IRType1 t, Reg dest, Reg base,
++		       Reg xr, int32_t ofs)
++{
++  if (irt_isnum(t)) {
++    emit_rxy(as, S390I_LDY, dest, xr, base, ofs);
++  } else if (irt_isinteger(t)) {
++    emit_rxy(as, S390I_LY, dest, xr, base, ofs+4);
++  } else if (irt_isaddr(t)) {
++    emit_ril(as, S390I_NIHF, dest, 0x7fff);  /* Strip the type (LJ_GCVMASK). */
++    emit_rxy(as, S390I_LG, dest, xr, base, ofs);
++  } else {
++    lj_assertA(0, "bad load type %d", irt_type(t));
++  }
++}
++
++/* Load/store instruction for a field or memory access of the IR type. */
++static S390Ins asm_fxloadins(IRIns *ir)
++{
++  switch (irt_type(ir->t)) {
++  case IRT_I8: return S390I_LGB;
++  case IRT_U8: return S390I_LLGC;
++  case IRT_I16: return S390I_LGH;
++  case IRT_U16: return S390I_LLGH;
++  case IRT_NUM: return S390I_LDY;
++  case IRT_FLOAT: return S390I_LEY;
++  default: return irt_is64(ir->t) ? S390I_LG : S390I_LY;
++  }
++}
++
++static S390Ins asm_fxstoreins(IRIns *ir)
++{
++  switch (irt_type(ir->t)) {
++  case IRT_I8: case IRT_U8: return S390I_STCY;
++  case IRT_I16: case IRT_U16: return S390I_STHY;
++  case IRT_NUM: return S390I_STDY;
++  case IRT_FLOAT: return S390I_STEY;
++  default: return irt_is64(ir->t) ? S390I_STG : S390I_STY;
++  }
++}
++
++/* xr = zero-extended 32 bit index * 8 (risbgn xr,idx,29,60+zero,3). */
++static void asm_fusexidx(ASMState *as, Reg xr, Reg idx)
++{
++  emit_ins(as, S390I_RISBGN | S390F_RR1(xr) | S390F_RR2(idx) |
++	       ((S390Ins)29 << 24) | ((S390Ins)(0x80|60) << 16) |
++	       ((S390Ins)3 << 8));
++}
++
++/* Array reference: dest = &array[idx]. */
++static void asm_aref(ASMState *as, IRIns *ir)
++{
++  Reg dest = ra_dest(as, ir, RSET_GPR);
++  Reg base;
++  if (irref_isk(ir->op2)) {
++    int32_t ofs = 8*IR(ir->op2)->i;
++    if (checkd20(ofs)) {
++      base = ra_alloc1(as, ir->op1, RSET_GPR);
++      emit_lso(as, S390I_LAY, dest, base, ofs);
++      return;
++    }
++  }
++  base = ra_alloc1(as, ir->op1, RSET_GPR);
++  {
++    Reg idx = ra_alloc1(as, ir->op2, rset_exclude(RSET_GPR, base));
++    /* The index is a 32 bit int with an undefined high half. */
++    emit_rrf(as, S390I_AGRK, dest, base, RID_TMP);
++    asm_fusexidx(as, RID_TMP, idx);
++  }
++}
++
++/* Hash reference with a constant key: check the key of node[slot]. */
++/* HREF: hash lookup of a key, following the hash chain. Result is a
++** pointer to the node (its value) or to niltv. merge is IR_EQ/IR_NE if a
++** following comparison with niltv is merged into a guard.
++*/
++static void asm_href(ASMState *as, IRIns *ir, IROp merge)
++{
++  RegSet allow = RSET_GPR;
++  int destused = ra_used(ir);
++  Reg dest = ra_dest(as, ir, allow);
++  Reg tab = ra_alloc1(as, ir->op1, rset_clear(allow, dest));
++  Reg tmp = RID_TMP, key = RID_NONE, tkey;
++  IRRef refkey = ir->op2;
++  IRIns *irkey = IR(refkey);
++  int isk = irref_isk(refkey);
++  IRType1 kt = irkey->t;
++  uint32_t khash;
++  MCLabel l_end, l_loop, l_next;
++  rset_clear(allow, tab);
++  lj_assertA(sizeof(Node) == 24, "bad Node size");
++
++  /* Allocate register for tkey outside of the loop. */
++  if (isk) {
++    int64_t kk;
++    if (irt_isaddr(kt)) {
++      kk = ((int64_t)irt_toitype(kt) << 47) | irkey[1].tv.u64;
++    } else if (irt_isnum(kt)) {
++      kk = (int64_t)ir_knum(irkey)->u64;
++      /* Assumes -0.0 is already canonicalized to +0.0. */
++    } else {
++      lj_assertA(irt_ispri(kt) && !irt_isnil(kt), "bad HREF key type");
++      kk = ~((int64_t)~irt_toitype(kt) << 47);
++    }
++    tkey = ra_allock(as, kk, allow);
++  } else {
++    tkey = ra_scratch(as, allow);
++  }
++  rset_clear(allow, tkey);
++
++  /* Key not found in chain: jump to exit (if merged) or load niltv. */
++  l_end = emit_label(as);
++  as->invmcp = NULL;
++  if (merge == IR_NE)
++    asm_guardcc(as, S390CC_ALWAYS);
++  else if (destused)
++    emit_lso(as, S390I_LAY, dest, RID_DISPATCH,
++	     dispofs(as, &J2G(as->J)->nilnode.val));
++
++  /* Follow hash chain until the end. The backward branch is patched in
++  ** below, once the loop start is known.
++  */
++  as->mcp -= 3;
++  l_next = as->mcp;
++  emit_rre(as, S390I_LTGR, dest, dest);
++  emit_lso(as, S390I_LG, dest, dest, (int32_t)offsetof(Node, next));
++  /* Type and value comparison. */
++  if (merge == IR_EQ)
++    asm_guardcc(as, S390CC_E);
++  else
++    emit_branch(as, S390CC_E, l_end);
++  emit_lso(as, S390I_CG, tkey, dest, (int32_t)offsetof(Node, key));
++  l_loop = as->mcp;
++  {
++    MCode *mcp = as->mcp;
++    as->mcp = l_next + 3;
++    emit_branch(as, S390CC_NE, l_loop);
++    as->mcp = mcp;
++  }
++
++  /* Construct tkey as canonicalized or tagged key. */
++  if (!isk) {
++    if (irt_isnum(kt)) {
++      key = ra_alloc1(as, refkey, RSET_FPR);
++      /* Canonicalize -0.0 to +0.0. */
++      emit_rrfm(as, S390I_LOCGR, tkey, S390CC_E, RID_R0);
++      emit_ri(as, S390I_LGHI, RID_R0, 0);
++      emit_rre(as, S390I_LTDBR, key, key);
++    } else {
++      lj_assertA(irt_isaddr(kt), "bad HREF key type");
++      key = ra_alloc1(as, refkey, allow);
++    }
++  }
++
++  /* Load main position relative to tab->node into dest. */
++  khash = isk ? ir_khash(as, irkey) : 1;
++  if (khash == 0) {
++    emit_lso(as, S390I_LG, dest, tab, (int32_t)offsetof(GCtab, node));
++  } else {
++    emit_lso(as, S390I_AG, dest, tab, (int32_t)offsetof(GCtab, node));
++    emit_ri(as, S390I_MGHI, dest, (int32_t)sizeof(Node));
++    emit_rre(as, S390I_LLGFR, dest, dest);
++    if (isk) {
++      emit_ril(as, S390I_NILF, dest, (int32_t)khash);
++      emit_lso(as, S390I_LY, dest, tab, (int32_t)offsetof(GCtab, hmask));
++    } else if (irt_isstr(kt)) {
++      emit_rrf(as, S390I_NRK, dest, dest, tmp);
++      emit_lso(as, S390I_LY, tmp, key, (int32_t)offsetof(GCstr, sid));
++      emit_lso(as, S390I_LY, dest, tab, (int32_t)offsetof(GCtab, hmask));
++    } else {  /* Must match with hashrot() in lj_tab.h (non-x86 variant). */
++      emit_rrf(as, S390I_NRK, dest, dest, tmp);
++      emit_lso(as, S390I_LY, tmp, tab, (int32_t)offsetof(GCtab, hmask));
++      /* lo in tmp, hi in dest. */
++      emit_rr(as, S390I_SR, dest, RID_R0);
++      emit_rsy(as, S390I_RLL, RID_R0, tmp, 0, HASH_ROT3);
++      emit_rr(as, S390I_XR, dest, tmp);
++      emit_rsy(as, S390I_RLL, dest, dest, 0, HASH_ROT1+HASH_ROT2);
++      emit_rr(as, S390I_SR, tmp, RID_R0);
++      emit_rsy(as, S390I_RLL, RID_R0, dest, 0, HASH_ROT1);
++      emit_rrf(as, S390I_XRK, tmp, tkey, dest);  /* lo ^= hi */
++      if (irt_isnum(kt)) {
++	emit_rsy(as, S390I_SLLK, dest, dest, 0, 1);  /* hi << 1 */
++	emit_rsy(as, S390I_SRLG, dest, tkey, 0, 32);
++	emit_rre(as, S390I_LGDR, tkey, key);
++      } else {
++	emit_rsy(as, S390I_SRLG, dest, tkey, 0, 32);
++	emit_ril(as, S390I_OIHF, tkey, (int32_t)(irt_toitype(kt) << 15));
++	emit_rre(as, S390I_LGR, tkey, key);
++      }
++    }
++  }
++  if (!isk && irt_isstr(kt)) {  /* tkey for strings, before the hash. */
++    emit_ril(as, S390I_OIHF, tkey, (int32_t)(irt_toitype(kt) << 15));
++    emit_rre(as, S390I_LGR, tkey, key);
++  }
++}
++
++static void asm_hrefk(ASMState *as, IRIns *ir)
++{
++  IRIns *kslot = IR(ir->op2);
++  IRIns *irkey = IR(kslot->op1);
++  int32_t ofs = (int32_t)(kslot->op2 * sizeof(Node));
++  int32_t kofs = ofs + (int32_t)offsetof(Node, key);
++  int bigofs = !checkd20(kofs);
++  Reg dest = (ra_used(ir) || bigofs) ? ra_dest(as, ir, RSET_GPR) : RID_NONE;
++  Reg node = ra_alloc1(as, ir->op1, RSET_GPR);
++  Reg idx = node;
++  RegSet allow = rset_exclude(RSET_GPR, node);
++  uint64_t k;
++  lj_assertA(ofs % sizeof(Node) == 0, "unaligned HREFK slot");
++  if (bigofs) {
++    idx = dest;
++    rset_clear(allow, dest);
++    kofs = (int32_t)offsetof(Node, key);
++  } else if (ra_hasreg(dest)) {
++    emit_lso(as, S390I_LAY, dest, node, ofs);
++  }
++  asm_guardcc(as, S390CC_NE);
++  if (irt_ispri(irkey->t)) {
++    k = ~((int64_t)~irt_toitype(irkey->t) << 47);
++  } else if (irt_isnum(irkey->t)) {
++    k = ir_knum(irkey)->u64;
++  } else {
++    k = ((uint64_t)irt_toitype(irkey->t) << 47) | (uint64_t)ir_kgc(irkey);
++  }
++  emit_lso(as, S390I_CG, ra_allock(as, (intptr_t)k, allow), idx, kofs);
++  if (bigofs) {
++    emit_ril(as, S390I_AGFI, dest, ofs);
++    emit_rre(as, S390I_LGR, dest, node);
++  }
++}
++
++/* Upvalue reference. */
++static void asm_uref(ASMState *as, IRIns *ir)
++{
++  Reg dest = ra_dest(as, ir, RSET_GPR);
++  int guarded = (irt_t(ir->t) & (IRT_GUARD|IRT_TYPE)) == (IRT_GUARD|IRT_PGC);
++  if (irref_isk(ir->op1) && !guarded) {
++    GCfunc *fn = ir_kfunc(IR(ir->op1));
++    MRef *v = &gcref(fn->l.uvptr[(ir->op2 >> 8)])->uv.v;
++    emit_lso(as, S390I_LG, dest, dest, 0);
++    emit_loadu64(as, dest, (uint64_t)(uintptr_t)v);
++  } else {
++    if (guarded)  /* UREFC: exit if open, UREFO: exit if closed. */
++      asm_guardcc(as, ir->o == IR_UREFC ? S390CC_E : S390CC_NE);
++    if (ir->o == IR_UREFC)
++      emit_lso(as, S390I_LAY, dest, dest, (int32_t)offsetof(GCupval, tv));
++    else
++      emit_lso(as, S390I_LG, dest, dest, (int32_t)offsetof(GCupval, v));
++    if (guarded) {
++      emit_rr(as, S390I_LTR, RID_TMP, RID_TMP);
++      emit_lso(as, S390I_LLGC, RID_TMP, dest,
++	       (int32_t)offsetof(GCupval, closed));
++    }
++    if (irref_isk(ir->op1)) {
++      GCfunc *fn = ir_kfunc(IR(ir->op1));
++      uint64_t k = gcrefu(fn->l.uvptr[(ir->op2 >> 8)]);
++      emit_loadu64(as, dest, k);
++    } else {
++      emit_lso(as, S390I_LG, dest, ra_alloc1(as, ir->op1, RSET_GPR),
++	       (int32_t)offsetof(GCfuncL, uvptr) + 8*(int32_t)(ir->op2 >> 8));
++    }
++  }
++}
++
++static void asm_fref(ASMState *as, IRIns *ir)
++{
++  UNUSED(as); UNUSED(ir);
++  lj_assertA(!ra_used(ir), "unfused FREF");
++}
++
++static void asm_fload(ASMState *as, IRIns *ir)
++{
++  Reg dest = ra_dest(as, ir, irt_isfp(ir->t) ? RSET_FPR : RSET_GPR);
++  Reg idx;
++  int32_t ofs;
++  if (ir->op1 == REF_NIL) {  /* FLOAD from GG_State with offset. */
++    idx = RID_DISPATCH;
++    ofs = (ir->op2 << 2) - GG_OFS(dispatch);
++  } else {
++    idx = ra_alloc1(as, ir->op1, RSET_GPR);
++    ofs = field_ofs[ir->op2];
++  }
++  emit_lso(as, asm_fxloadins(ir), dest, idx, ofs);
++}
++
++static void asm_fstore(ASMState *as, IRIns *ir)
++{
++  if (ir->r != RID_SINK) {
++    Reg src = ra_alloc1(as, ir->op2, irt_isfp(ir->t) ? RSET_FPR : RSET_GPR);
++    IRIns *irf = IR(ir->op1);
++    Reg idx = ra_alloc1(as, irf->op1, rset_exclude(RSET_GPR, src));
++    int32_t ofs = field_ofs[irf->op2];
++    emit_lso(as, asm_fxstoreins(ir), src, idx, ofs);
++  }
++}
++
++/* Load/store to an address in a register, with a fused constant offset
++** (p64 ADD of a constant).
++*/
++static void asm_fusexref(ASMState *as, S390Ins ins, Reg rd, IRRef ref,
++			 RegSet allow)
++{
++  IRIns *ir = IR(ref);
++  int32_t ofs = 0;
++  if (ra_noreg(ir->r) && ir->o == IR_ADD && irt_is64(ir->t) &&
++      asm_isk32(as, ir->op2, &ofs) && checkd20(ofs)) {
++    ref = ir->op1;
++  } else {
++    ofs = 0;
++  }
++  emit_lso(as, ins, rd, ra_alloc1(as, ref, allow), ofs);
++}
++
++static void asm_xload(ASMState *as, IRIns *ir)
++{
++  Reg dest = ra_dest(as, ir, irt_isfp(ir->t) ? RSET_FPR : RSET_GPR);
++  asm_fusexref(as, asm_fxloadins(ir), dest, ir->op1, RSET_GPR);
++}
++
++static void asm_xstore(ASMState *as, IRIns *ir)
++{
++  if (ir->r != RID_SINK) {
++    Reg src = ra_alloc1(as, ir->op2, irt_isfp(ir->t) ? RSET_FPR : RSET_GPR);
++    asm_fusexref(as, asm_fxstoreins(ir), src, ir->op1,
++		 rset_exclude(RSET_GPR, src));
++  }
++}
++
++#if LJ_HASFFI
++static void asm_cnew(ASMState *as, IRIns *ir)
++{
++  CTState *cts = ctype_ctsG(J2G(as->J));
++  CTypeID id = (CTypeID)IR(ir->op1)->i;
++  CTSize sz;
++  CTInfo info = lj_ctype_info(cts, id, &sz);
++  const CCallInfo *ci = &lj_ir_callinfo[IRCALL_lj_mem_newgco];
++  IRRef args[4];
++  RegSet allow = (RSET_GPR & ~RSET_SCRATCH);
++  lj_assertA(sz != CTSIZE_INVALID || (ir->o == IR_CNEW && ir->op2 != REF_NIL),
++	     "bad CNEW/CNEWI operands");
++
++  as->gcsteps++;
++  asm_setupresult(as, ir, ci);  /* GCcdata * */
++  /* Initialize immutable cdata object. */
++  if (ir->o == IR_CNEWI) {
++    int32_t ofs = sizeof(GCcdata);
++    Reg r = ra_alloc1(as, ir->op2, allow);
++    lj_assertA(sz == 4 || sz == 8, "bad CNEWI size %d", sz);
++    emit_lso(as, sz == 8 ? S390I_STG : S390I_STY, r, RID_RET, ofs);
++  } else if (ir->op2 != REF_NIL) {  /* Create VLA/VLS/aligned cdata. */
++    ci = &lj_ir_callinfo[IRCALL_lj_cdata_newv];
++    args[0] = ASMREF_L;     /* lua_State *L */
++    args[1] = ir->op1;      /* CTypeID id   */
++    args[2] = ir->op2;      /* CTSize sz    */
++    args[3] = ASMREF_TMP1;  /* CTSize align */
++    asm_gencall(as, ci, args);
++    emit_loadi(as, ra_releasetmp(as, ASMREF_TMP1), (int32_t)ctype_align(info));
++    return;
++  }
++
++  /* Initialize gct and ctypeid. lj_mem_newgco() already sets marked. */
++  emit_lso(as, S390I_STCY, RID_TMP, RID_RET, offsetof(GCcdata, gct));
++  emit_lso(as, S390I_STHY, RID_R3, RID_RET, offsetof(GCcdata, ctypeid));
++  emit_loadi(as, RID_TMP, ~LJ_TCDATA);
++  emit_loadi(as, RID_R3, (int32_t)id);
++  args[0] = ASMREF_L;     /* lua_State *L */
++  args[1] = ASMREF_TMP1;  /* MSize size   */
++  asm_gencall(as, ci, args);
++  ra_allockreg(as, (int32_t)(sz+sizeof(GCcdata)),
++	       ra_releasetmp(as, ASMREF_TMP1));
++}
++#endif
++
++/* Fuse an array or hash slot reference into a memory operand
++** (base + xr + ofs). For a variable array index, *xsrcp is the index
++** register: the caller emits asm_fusexidx() after the memory accesses.
++*/
++static Reg asm_fuseahuref(ASMState *as, IRRef ref, int32_t *ofsp, Reg *xrp,
++			  Reg *xsrcp, RegSet allow)
++{
++  IRIns *ir = IR(ref);
++  *xrp = 0; *xsrcp = RID_NONE;
++  if (ra_noreg(ir->r) && mayfuse(as, ref)) {
++    if (ir->o == IR_AREF) {
++      if (irref_isk(ir->op2)) {
++	int32_t ofs = 8*IR(ir->op2)->i;
++	if (checkd20(ofs) && checkd20(ofs+4)) {
++	  *ofsp = ofs;
++	  return ra_alloc1(as, ir->op1, allow);
++	}
++      } else {
++	Reg base = ra_alloc1(as, ir->op1, allow);
++	Reg idx;
++	rset_clear(allow, base);
++	idx = ra_alloc1(as, ir->op2, allow);
++	rset_clear(allow, idx);
++	*xrp = ra_scratch(as, allow);
++	*xsrcp = idx;
++	*ofsp = 0;
++	return base;
++      }
++    } else if (ir->o == IR_HREFK) {
++      int32_t ofs = (int32_t)(sizeof(Node)*IR(ir->op2)->op2);
++      if (checkd20(ofs) && checkd20(ofs+4)) {
++	*ofsp = ofs;
++	return ra_alloc1(as, ir->op1, allow);
++      }
++    }
++  }
++  *ofsp = 0;
++  return ra_alloc1(as, ref, allow);
++}
++
++/* Array, hash, upvalue or vararg load with type check. */
++static void asm_ahuvload(ASMState *as, IRIns *ir)
++{
++  Reg base, tmp, xr = 0, xsrc = RID_NONE, dest = RID_NONE;
++  RegSet gpr = RSET_GPR;
++  int32_t ofs = 0;
++  lj_assertA(irt_isnum(ir->t) || irt_ispri(ir->t) || irt_isaddr(ir->t) ||
++	     irt_isint(ir->t),
++	     "bad load type %d", irt_type(ir->t));
++  if (ra_used(ir) && !irt_ispri(ir->t)) {
++    dest = ra_dest(as, ir, irt_isnum(ir->t) ? RSET_FPR : RSET_GPR);
++    if (dest < RID_MAX_GPR) rset_clear(gpr, dest);
++  }
++  tmp = ra_scratch(as, gpr);
++  rset_clear(gpr, tmp);
++  if (ir->o == IR_VLOAD) {
++    base = ra_alloc1(as, ir->op1, gpr);
++    ofs = 8 * ir->op2;
++  } else {
++    base = asm_fuseahuref(as, ir->op1, &ofs, &xr, &xsrc, gpr);
++  }
++  if (ra_hasreg(dest))
++    asm_tvload(as, ir->t, dest, base, xr, ofs);
++  /* Always do the type check, even if the load result is unused. */
++  asm_typecheck(as, ir->t, tmp, base, xr, ofs);
++  if (xr) asm_fusexidx(as, xr, xsrc);
++}
++
++/* Array, hash or upvalue store. */
++static void asm_ahustore(ASMState *as, IRIns *ir)
++{
++  if (ir->r != RID_SINK) {
++    Reg base, xr, xsrc;
++    int32_t ofs;
++    if (irt_isnum(ir->t)) {
++      Reg src = ra_alloc1(as, ir->op2, RSET_FPR);
++      base = asm_fuseahuref(as, ir->op1, &ofs, &xr, &xsrc, RSET_GPR);
++      emit_rxy(as, S390I_STDY, src, xr, base, ofs);
++    } else {
++      RegSet allow = RSET_GPR;
++      if (!irref_isk(ir->op2))  /* Keep the value out of the address regs. */
++	rset_clear(allow, ra_alloc1(as, ir->op2, allow));
++      base = asm_fuseahuref(as, ir->op1, &ofs, &xr, &xsrc, allow);
++      asm_tvstore64(as, base, xr, ofs, ir->op2);
++    }
++    if (xr) asm_fusexidx(as, xr, xsrc);
++  }
++}
++
++/* Return to lower frame. Guard that it goes to the right spot. */
++static void asm_retf(ASMState *as, IRIns *ir)
++{
++  Reg base = ra_alloc1(as, REF_BASE, RSET_GPR);
++  void *pc = ir_kptr(IR(ir->op2));
++  int32_t delta = 1+LJ_FR2+bc_a(*((const BCIns *)pc - 1));
++  as->topslot -= (BCReg)delta;
++  if ((int32_t)as->topslot < 0) as->topslot = 0;
++  irt_setmark(IR(REF_BASE)->t);  /* Children must not coalesce with BASE reg. */
++  emit_setgl(as, base, jit_base);
++  emit_addptr(as, base, -8*delta);
++  asm_guardcc(as, S390CC_NE);
++  emit_lso(as, S390I_CG,
++	   ra_allock(as, (intptr_t)pc, rset_exclude(RSET_GPR, base)), base, -8);
++}
++
++/* -- Type conversions ---------------------------------------------------- */
++
++/* Checked conversion of a number to an int (exit if not exact). */
++static void asm_tointg(ASMState *as, IRIns *ir, Reg left)
++{
++  Reg tmp = ra_scratch(as, rset_exclude(RSET_FPR, left));
++  Reg dest = ra_dest(as, ir, RSET_GPR);
++  asm_guardcc(as, S390CC_NE);  /* Also exits if unordered (NaN). */
++  emit_rre(as, S390I_CDBR, tmp, left);
++  emit_rre(as, S390I_CDFBR, tmp, dest);
++  emit_rrfm(as, S390I_CFDBR, dest, 5, left);  /* Round toward 0. */
++}
++
++static void asm_conv(ASMState *as, IRIns *ir)
++{
++  IRType st = (IRType)(ir->op2 & IRCONV_SRCMASK);
++  int st64 = (st == IRT_I64 || st == IRT_U64 || st == IRT_P64);
++  int stfp = (st == IRT_NUM || st == IRT_FLOAT);
++  IRRef lref = ir->op1;
++  lj_assertA(irt_type(ir->t) != st, "inconsistent types for CONV");
++  if (irt_isfp(ir->t)) {
++    Reg dest = ra_dest(as, ir, RSET_FPR);
++    if (stfp) {  /* FP to FP conversion. */
++      emit_rre(as, st == IRT_NUM ? S390I_LEDBR : S390I_LDEBR,
++	       dest, ra_alloc1(as, lref, RSET_FPR));
++    } else {  /* Integer to FP conversion. */
++      Reg left = ra_alloc1(as, lref, RSET_GPR);
++      int fl = irt_isfloat(ir->t);
++      if (st == IRT_INT)
++	emit_rre(as, fl ? S390I_CEFBR : S390I_CDFBR, dest, left);
++      else if (st == IRT_I64)
++	emit_rre(as, fl ? S390I_CEGBR : S390I_CDGBR, dest, left);
++      else if (st == IRT_U32)
++	emit_rrfm(as, fl ? S390I_CELFBR : S390I_CDLFBR, dest, 0, left);
++      else if (st == IRT_U64)
++	emit_rrfm(as, fl ? S390I_CELGBR : S390I_CDLGBR, dest, 0, left);
++      else
++	asm_nyi(as);
++    }
++  } else if (stfp) {  /* FP to integer conversion. */
++    if (irt_isguard(ir->t)) {
++      /* Checked conversions are only supported from number to int. */
++      lj_assertA(irt_isint(ir->t) && st == IRT_NUM,
++		 "bad type for checked CONV");
++      asm_tointg(as, ir, ra_alloc1(as, lref, RSET_FPR));
++    } else {
++      Reg left = ra_alloc1(as, lref, RSET_FPR);
++      Reg dest = ra_dest(as, ir, RSET_GPR);
++      lj_assertA(!irt_isu32(ir->t), "bad CONV u32.fp emitted");
++      if (irt_isu64(ir->t))
++	asm_nyi(as);
++      else if (irt_is64(ir->t))
++	emit_rrfm(as, st == IRT_NUM ? S390I_CGDBR : S390I_CGEBR, dest, 5, left);
++      else
++	emit_rrfm(as, st == IRT_NUM ? S390I_CFDBR : S390I_CFEBR, dest, 5, left);
++    }
++  } else if (st >= IRT_I8 && st <= IRT_U16) { /* Extend to 32 bit integer. */
++    Reg dest = ra_dest(as, ir, RSET_GPR);
++    Reg left = ra_alloc1(as, lref, RSET_GPR);
++    S390Ins ins = st == IRT_I8 ? S390I_LGBR :
++		  st == IRT_U8 ? S390I_LLGCR :
++		  st == IRT_I16 ? S390I_LGHR : S390I_LLGHR;
++    lj_assertA(irt_isint(ir->t) || irt_isu32(ir->t), "bad type for CONV EXT");
++    emit_rre(as, ins, dest, left);
++  } else {
++    Reg dest = ra_dest(as, ir, RSET_GPR);
++    if (irt_is64(ir->t) && !st64) {
++      /* 32 to 64 bit extension: the high half must be set explicitly. */
++      Reg left = ra_alloc1(as, lref, RSET_GPR);
++      emit_rre(as, (ir->op2 & IRCONV_SEXT) ? S390I_LGFR : S390I_LLGFR,
++	       dest, left);
++    } else {
++      /* 64/64 or 32/32 bit no-op (cast), or 64 to 32 bit truncation (the
++      ** low half is the 32 bit value).
++      */
++      ra_leftov(as, dest, lref);  /* Do nothing, but may need to move regs. */
++    }
++  }
++}
++
++
++/* Stack slot load: SLOAD with an optional type check. */
++static void asm_sload(ASMState *as, IRIns *ir)
++{
++  int32_t ofs = 8*((int32_t)ir->op1-2);
++  IRType1 t = ir->t;
++  Reg dest = RID_NONE, base;
++  RegSet allow = RSET_GPR;
++  lj_assertA(!(ir->op2 & IRSLOAD_PARENT),
++	     "bad parent SLOAD");  /* Handled by asm_head_side(). */
++  lj_assertA(irt_isguard(t) || !(ir->op2 & IRSLOAD_TYPECHECK),
++	     "inconsistent SLOAD variant");
++  if ((ir->op2 & IRSLOAD_CONVERT) && irt_isguard(t) && irt_isint(t)) {
++    dest = ra_scratch(as, RSET_FPR);
++    asm_tointg(as, ir, dest);
++    t.irt = IRT_NUM;  /* Check for original type. */
++  } else if ((ir->op2 & IRSLOAD_CONVERT)) {
++    if (irt_isint(t)) {  /* Truncate number to int. */
++      Reg d = ra_dest(as, ir, RSET_GPR);
++      dest = ra_scratch(as, RSET_FPR);
++      emit_rrfm(as, S390I_CFDBR, d, 5, dest);  /* Round toward 0. */
++      t.irt = IRT_NUM;
++    } else {  /* Convert int to number. */
++      Reg d = ra_dest(as, ir, RSET_FPR);
++      dest = ra_scratch(as, allow);
++      emit_rre(as, S390I_CDFBR, d, dest);
++      t.irt = IRT_INT;
++    }
++    if (dest < RID_MAX_GPR) rset_clear(allow, dest);
++  } else if (ra_used(ir)) {
++    lj_assertA(irt_isnum(t) || irt_isint(t) || irt_isaddr(t),
++	       "bad SLOAD type %d", irt_type(t));
++    dest = ra_dest(as, ir, irt_isnum(t) ? RSET_FPR : allow);
++    if (ra_hasreg(dest) && dest < RID_MAX_GPR) rset_clear(allow, dest);
++  }
++  base = ra_alloc1(as, REF_BASE, allow);
++  rset_clear(allow, base);
++  if ((ir->op2 & IRSLOAD_KEYINDEX)) {  /* Control var of pairs(). */
++    Reg tmp = ra_scratch(as, allow);
++    asm_guardcc(as, S390CC_NE);
++    emit_ril(as, S390I_CFI, tmp, (int32_t)LJ_KEYINDEX);
++    emit_lso(as, S390I_LY, tmp, base, ofs);  /* High word: LJ_KEYINDEX. */
++  } else if ((ir->op2 & IRSLOAD_TYPECHECK)) {
++    asm_typecheck(as, t, ra_scratch(as, allow), base, 0, ofs);
++  }
++  if (ra_hasreg(dest))
++    asm_tvload(as, t, dest, base, 0, ofs);
++}
++
++/* -- Stack handling ------------------------------------------------------ */
++
++/* Check Lua stack size for overflow. Use exit handler as fallback. */
++static void asm_stack_check(ASMState *as, BCReg topslot,
++			    IRIns *irp, RegSet allow, ExitNo exitno)
++{
++  Reg pbase = RID_BASE;
++  int restore = 0;
++  if (irp) {
++    pbase = irp->r;
++    if (!ra_hasreg(pbase)) {
++      if (allow) {
++	pbase = rset_pickbot(allow);
++      } else {
++	pbase = RID_RET;
++	restore = 1;
++      }
++    }
++  }
++  /* Exit if L->maxstack - base <= 8*topslot (unsigned). */
++  emit_branch(as, S390CC_LE, asm_exitstub_addr(as, exitno));
++  if (restore)  /* Restore temp. register. */
++    emit_lso(as, S390I_LG, pbase, RID_SP, SPOFS_TMP);
++  emit_ril(as, S390I_CLGFI, RID_TMP, (int32_t)(8*topslot));
++  emit_rre(as, S390I_SGR, RID_TMP, pbase);
++  emit_lso(as, S390I_LG, RID_TMP, RID_TMP,
++	   (int32_t)offsetof(lua_State, maxstack));
++  if (irp && !ra_hasreg(irp->r)) {
++    emit_getgl(as, pbase, jit_base);
++    if (restore)  /* Save temp register. */
++      emit_lso(as, S390I_STG, pbase, RID_SP, SPOFS_TMP);
++  }
++  emit_getgl(as, RID_TMP, cur_L);
++}
++
++/* Store a tagged 64 bit TValue (int, GC object or primitive). */
++static void asm_tvstore64(ASMState *as, Reg base, Reg xr, int32_t ofs,
++			  IRRef ref)
++{
++  RegSet allow = rset_exclude(RSET_GPR, base);
++  if (xr) rset_clear(allow, xr);
++  IRIns *ir = IR(ref);
++  lj_assertA(irt_ispri(ir->t) || irt_isaddr(ir->t) || irt_isinteger(ir->t),
++	     "store of IR type %d", irt_type(ir->t));
++  if (irref_isk(ref)) {
++    TValue k;
++    lj_ir_kvalue(as->J->L, &k, ir);
++    emit_rxy(as, S390I_STG, ra_allock(as, (intptr_t)k.u64, allow), xr, base,
++	     ofs);
++  } else {
++    Reg src = ra_alloc1(as, ref, allow);
++    uint32_t hi = irt_ispri(ir->t) ?
++      (((uint32_t)irt_toitype(ir->t) << 15) | 0x7fff) :
++      ((uint32_t)irt_toitype(ir->t) << 15);
++    emit_rxy(as, S390I_STG, RID_TMP, xr, base, ofs);
++    emit_ril(as, S390I_OIHF, RID_TMP, (int32_t)hi);
++    if (irt_isinteger(ir->t))
++      emit_rre(as, S390I_LLGFR, RID_TMP, src);  /* Zero-extend int. */
++    else
++      emit_rre(as, S390I_LGR, RID_TMP, src);
++  }
++}
++
++/* Restore Lua stack from on-trace state. */
++static void asm_stack_restore(ASMState *as, SnapShot *snap)
++{
++  SnapEntry *map = &as->T->snapmap[snap->mapofs];
++#ifdef LUA_USE_ASSERT
++  SnapEntry *flinks = &as->T->snapmap[snap_nextofs(as->T, snap)-1-LJ_FR2];
++#endif
++  MSize n, nent = snap->nent;
++  /* Store the value of all modified slots to the Lua stack. */
++  for (n = 0; n < nent; n++) {
++    SnapEntry sn = map[n];
++    BCReg s = snap_slot(sn);
++    int32_t ofs = 8*((int32_t)s-1-LJ_FR2);
++    IRRef ref = snap_ref(sn);
++    IRIns *ir = IR(ref);
++    if ((sn & SNAP_NORESTORE))
++      continue;
++    if ((sn & SNAP_KEYINDEX)) {
++      RegSet allow = rset_exclude(RSET_GPR, RID_BASE);
++      Reg r = irref_isk(ref) ? ra_allock(as, ir->i, allow) :
++			       ra_alloc1(as, ref, allow);
++      rset_clear(allow, r);
++      emit_lso(as, S390I_STY, r, RID_BASE, ofs+4);
++      emit_lso(as, S390I_STY, ra_allock(as, LJ_KEYINDEX, allow), RID_BASE, ofs);
++    } else if (irt_isnum(ir->t)) {
++      Reg src = ra_alloc1(as, ref, RSET_FPR);
++      emit_lso(as, S390I_STDY, src, RID_BASE, ofs);
++    } else {
++      asm_tvstore64(as, RID_BASE, 0, ofs, ref);
++    }
++    checkmclim(as);
++  }
++  lj_assertA(map + nent == flinks, "inconsistent frames in snapshot");
++}
++
++/* -- Head of trace ------------------------------------------------------- */
++
++/* Coalesce BASE register for a root trace. */
++static void asm_head_root_base(ASMState *as)
++{
++  IRIns *ir = IR(REF_BASE);
++  Reg r = ir->r;
++  if (ra_hasreg(r)) {
++    ra_free(as, r);
++    if (rset_test(as->modset, r) || irt_ismarked(ir->t))
++      ir->r = RID_INIT;  /* No inheritance for modified BASE register. */
++    if (r != RID_BASE)
++      emit_movrr(as, ir, r, RID_BASE);
++  }
++}
++
++/* Coalesce BASE register for a side trace. */
++static Reg asm_head_side_base(ASMState *as, IRIns *irp)
++{
++  IRIns *ir = IR(REF_BASE);
++  Reg r = ir->r;
++  if (ra_hasreg(r)) {
++    ra_free(as, r);
++    if (rset_test(as->modset, r) || irt_ismarked(ir->t))
++      ir->r = RID_INIT;  /* No inheritance for modified BASE register. */
++    if (irp->r == r) {
++      return r;  /* Same BASE register already coalesced. */
++    } else if (ra_hasreg(irp->r) && rset_test(as->freeset, irp->r)) {
++      /* Move from coalesced parent reg. */
++      emit_movrr(as, ir, r, irp->r);
++      return irp->r;
++    } else {
++      emit_getgl(as, r, jit_base);  /* Otherwise reload BASE. */
++    }
++  }
++  return RID_NONE;
++}
++
++/* -- Tail of trace ------------------------------------------------------- */
++
++/* Write an instruction forwards (for fixups). Returns the next address. */
++static MCode *asm_insfwd(MCode *p, S390Ins ins)
++{
++  switch ((uint32_t)(ins >> 46)) {
++  case 0:
++    *p++ = (MCode)(ins >> 32);
++    break;
++  case 1: case 2:
++    *p++ = (MCode)(ins >> 32); *p++ = (MCode)(ins >> 16);
++    break;
++  default:
++    *p++ = (MCode)(ins >> 32); *p++ = (MCode)(ins >> 16); *p++ = (MCode)ins;
++    break;
++  }
++  return p;
++}
++
++/* Fixup the loop branch: brcl 15, <loop start>. */
++static void asm_loop_fixup(ASMState *as)
++{
++  if (as->loopinv) {  /* Inverted guard branch before the exit branch. */
++    MCode *p = as->mctop - 6;
++    ptrdiff_t delta = as->mcp - p;
++    p[1] = (MCode)((uint32_t)delta >> 16);
++    p[2] = (MCode)delta;
++  } else {
++    MCode *p = as->mctop - 3;
++    ptrdiff_t delta = as->mcp - p;
++    asm_insfwd(p, S390I_BRCL | S390F_RR1(S390CC_ALWAYS) |
++		  S390F_I32((int32_t)delta));
++  }
++}
++
++static void asm_loop_tail_fixup(ASMState *as)
++{
++  UNUSED(as);  /* Nothing to do. */
++}
++
++/* Fixup the tail: undo the stack adjustment and jump to the linked trace or
++** to the interpreter (MULTRES in RID_RET, BASE, PC in RID_LPC).
++*/
++static void asm_tail_fixup(ASMState *as, TraceNo lnk)
++{
++  MCode *mcp = as->mctail;
++  MCode *target;
++  int32_t spadj = as->T->spadjust;
++  if (spadj)
++    mcp = asm_insfwd(mcp, S390I_LAY | S390F_RR1(RID_SP) | S390F_B2(RID_SP) |
++			  S390F_D20(spadj));
++  target = lnk ? traceref(as->J, lnk)->mcode : asm_vmcode(lj_vm_exit_interp);
++  mcp = asm_insfwd(mcp, S390I_BRCL | S390F_RR1(S390CC_ALWAYS) |
++			S390F_I32((int32_t)(target - mcp)));
++  while (as->mctop > mcp) *--as->mctop = (MCode)(S390I_BCR >> 32);  /* nop */
++}
++
++/* Prepare tail of code. */
++static void asm_tail_prep(ASMState *as, TraceNo lnk)
++{
++  MCode *p = as->mctop - 3;  /* Leave room for the final branch. */
++  UNUSED(lnk);
++  if (as->loopref) {
++    as->invmcp = as->mcp = p;
++  } else {
++    p -= 3;  /* Leave room for the stack pointer adjustment. */
++    as->mcp = p;
++    as->invmcp = NULL;
++  }
++  as->mctail = p;
++}
++
++/* -- Trace setup --------------------------------------------------------- */
++
++static void asm_setup_target(ASMState *as)
++{
++  /* May need extra exit for asm_stack_check on side traces. */
++  asm_exitstub_setup(as, as->T->nsnap + (as->parent ? 1 : 0));
++}
++
++/* -- Trace patching ------------------------------------------------------ */
++
++/* Instruction length in halfwords. */
++#define s390_inslen(hw)	((hw) < 0x4000 ? 1 : (hw) < 0xc000 ? 2 : 3)
++
++/* Patch exit jumps of existing machine code to a new target. */
++void lj_asm_patchexit(jit_State *J, GCtrace *T, ExitNo exitno, MCode *target)
++{
++  MCode *p = T->mcode;
++  MCode *pe = (MCode *)((char *)p + T->szmcode);
++  MCode *cstart = NULL, *cend = p;
++  MCode *mcarea = lj_mcode_patch(J, p, 0);
++  MCode *px = exitstub_trace_addr(T, exitno);
++  /* Note: this assumes a trace exit is only ever patched once. */
++  while (p < pe) {
++    MCode ins = *p;
++    int len = s390_inslen(ins);
++    /* Look for brcl <exit stub>, replace with brcl <target>. */
++    if (len == 3 && (ins & 0xff0f) == 0xc004 &&
++	(int32_t)(((uint32_t)p[1] << 16) | p[2]) == (int32_t)(px - p)) {
++      ptrdiff_t delta = target - p;
++      lj_assertJ(delta == (int32_t)delta, "branch target out of range");
++      p[1] = (MCode)((uint32_t)delta >> 16);
++      p[2] = (MCode)delta;
++      if (!cstart) cstart = p;
++      cend = p + 3;
++    }
++    p += len;
++  }
++  lj_assertJ(p == pe, "bad instruction stream");
++  /* Also patch the exit stub itself (bras -> brc 15), if within range. */
++  {
++    ptrdiff_t delta = target - px;
++    if (checki16(delta)) {
++      px[0] = (MCode)(S390I_BRC >> 32) | (S390CC_ALWAYS << 4);
++      px[1] = (MCode)delta;
++      if (!cstart) cstart = px;
++      cend = px + 2;
++    }
++  }
++  if (cstart) lj_mcode_sync(cstart, cend);
++  lj_mcode_patch(J, mcarea, 1);
++}
+diff --git a/src/lj_dispatch.c b/src/lj_dispatch.c
+index c63ad3e4..80438786 100644
+--- a/src/lj_dispatch.c
++++ b/src/lj_dispatch.c
+@@ -49,11 +49,18 @@ LJ_FUNCA_NORET void LJ_FASTCALL lj_ffh_coroutine_wrap_err(lua_State *L,
+ #define lj_dispatch_profile	lj_dispatch_ins
+ #endif
+ 
++#if LJ_ABI_XPLINK
++#define ldexp	lj_vm_cldexp  /* See lj_vmmath.c. */
++#endif
++
+ #define GOTFUNC(name)	(ASMFunction)name,
+ static const ASMFunction dispatch_got[] = {
+   GOTDEF(GOTFUNC)
+ };
+ #undef GOTFUNC
++#if LJ_ABI_XPLINK
++#undef ldexp
++#endif
+ #endif
+ 
+ /* Initialize instruction dispatch table and hot counters. */
+diff --git a/src/lj_emit_s390x.h b/src/lj_emit_s390x.h
+new file mode 100644
+index 00000000..1e93d9f6
+--- /dev/null
++++ b/src/lj_emit_s390x.h
+@@ -0,0 +1,283 @@
++/*
++** s390x instruction emitter.
++** Copyright (C) 2005-2026 Mike Pall. See Copyright Notice in luajit.h
++**
++** Machine code is generated backwards, in halfwords (MCode is uint16_t).
++** Instructions are 2, 4 or 6 bytes long.
++**
++** Conventions for the backend:
++** - 32 bit operations (AR, LR, LY, ...) leave the high half of a GPR
++**   untouched. The high half of a register holding a 32 bit IR value is
++**   undefined: every 64 bit use of such a value must extend it first
++**   (LGFR/LLGFR), e.g. for index scaling, pointer arithmetic, 64 bit
++**   compares and conversions.
++** - Most arithmetic sets the condition code. Everything the register
++**   allocator may put between a compare and its branch must leave it alone:
++**   moves (LGR, LDR), constant loads (LGHI, LGFI, LLILF, LLIHF, IILF, LDGR,
++**   LZDR), loads/stores and LAY. emit_addptr() uses LAY for this reason.
++** - Inverting a branch condition is mask ^ 15 (this also handles unordered
++**   FP compares).
++*/
++
++/* -- Encoders ------------------------------------------------------------ */
++
++/* Operand fields, as shifts into the 48 bit left-aligned instruction. */
++#define S390F_RR1(r)	((S390Ins)((r) & 15) << 36)	/* RR, RX, RI, RIL, RXY, RSY */
++#define S390F_RR2(r)	((S390Ins)((r) & 15) << 32)	/* RR r2, RX/RXY x2, RSY r3 */
++#define S390F_RRE1(r)	((S390Ins)((r) & 15) << 20)	/* RRE, RRF r1 */
++#define S390F_RRE2(r)	((S390Ins)((r) & 15) << 16)	/* RRE, RRF r2 */
++#define S390F_RRF3(r)	((S390Ins)((r) & 15) << 28)	/* RRF-a r3, RRF-e m3 */
++#define S390F_B2(r)	((S390Ins)((r) & 15) << 28)	/* RX, RXY, RSY b2 */
++#define S390F_D12(d)	((S390Ins)((d) & 0xfff) << 16)
++#define S390F_D20(d)	(S390F_D12(d) | (S390Ins)(((d) >> 12) & 0xff) << 8)
++#define S390F_I16(i)	((S390Ins)((i) & 0xffff) << 16)
++#define S390F_I32(i)	((S390Ins)((uint32_t)(i)))
++
++#define checkd12(d)	((uint32_t)(d) < 4096)
++#define checkd20(d)	((d) >= -524288 && (d) <= 524287)
++
++/* Emit one instruction (backwards). */
++static void emit_ins(ASMState *as, S390Ins ins)
++{
++  MCode *p = as->mcp;
++  switch ((uint32_t)(ins >> 46)) {
++  case 0:
++    *--p = (MCode)(ins >> 32);
++    break;
++  case 1: case 2:
++    *--p = (MCode)(ins >> 16);
++    *--p = (MCode)(ins >> 32);
++    break;
++  default:
++    *--p = (MCode)ins;
++    *--p = (MCode)(ins >> 16);
++    *--p = (MCode)(ins >> 32);
++    break;
++  }
++  as->mcp = p;
++}
++
++/* op r1,r2 (RR). */
++static void emit_rr(ASMState *as, S390Ins ins, Reg r1, Reg r2)
++{
++  emit_ins(as, ins | S390F_RR1(r1) | S390F_RR2(r2));
++}
++
++/* op r1,r2 (RRE). */
++static void emit_rre(ASMState *as, S390Ins ins, Reg r1, Reg r2)
++{
++  emit_ins(as, ins | S390F_RRE1(r1) | S390F_RRE2(r2));
++}
++
++/* op r1,r2,r3 (RRF-a, distinct operands). */
++static void emit_rrf(ASMState *as, S390Ins ins, Reg r1, Reg r2, Reg r3)
++{
++  emit_ins(as, ins | S390F_RRE1(r1) | S390F_RRE2(r2) | S390F_RRF3(r3));
++}
++
++/* op r1,m3,r2 (RRF-e, m3 is the rounding mode). */
++static void emit_rrfm(ASMState *as, S390Ins ins, Reg r1, uint32_t m3, Reg r2)
++{
++  emit_ins(as, ins | S390F_RRE1(r1) | S390F_RRE2(r2) | S390F_RRF3(m3));
++}
++
++/* op r1,i16 (RI). */
++static void emit_ri(ASMState *as, S390Ins ins, Reg r1, int32_t i)
++{
++  lj_assertA(checki16(i) || (uint32_t)i <= 0xffff, "bad 16 bit immediate");
++  emit_ins(as, ins | S390F_RR1(r1) | S390F_I16(i));
++}
++
++/* op r1,i32 (RIL). */
++static void emit_ril(ASMState *as, S390Ins ins, Reg r1, int32_t i)
++{
++  emit_ins(as, ins | S390F_RR1(r1) | S390F_I32(i));
++}
++
++/* op r1,d12(x2,b2) (RX). */
++static void emit_rx(ASMState *as, S390Ins ins, Reg r1, Reg x2, Reg b2,
++		    int32_t d)
++{
++  lj_assertA(checkd12(d), "bad 12 bit displacement");
++  emit_ins(as, ins | S390F_RR1(r1) | S390F_RR2(x2) | S390F_B2(b2) |
++	       S390F_D12(d));
++}
++
++/* op r1,d20(x2,b2) (RXY), op r1,d12(x2,b2) (RXE). */
++static void emit_rxy(ASMState *as, S390Ins ins, Reg r1, Reg x2, Reg b2,
++		     int32_t d)
++{
++  lj_assertA(checkd20(d), "bad 20 bit displacement");
++  emit_ins(as, ins | S390F_RR1(r1) | S390F_RR2(x2) | S390F_B2(b2) |
++	       S390F_D20(d));
++}
++
++/* op r1,r3,d20(b2) (RSY). */
++static void emit_rsy(ASMState *as, S390Ins ins, Reg r1, Reg r3, Reg b2,
++		     int32_t d)
++{
++  emit_rxy(as, ins, r1, r3, b2, d);
++}
++
++/* Load/store r with a base register and an offset: op r,ofs(base). */
++static void emit_lso(ASMState *as, S390Ins ins, Reg r, Reg base, int32_t ofs)
++{
++  emit_rxy(as, ins, r, 0, base, ofs);
++}
++
++/* -- Branches ------------------------------------------------------------ */
++
++/* Relative branch distance in halfwords. */
++static int32_t emit_reldist(ASMState *as, MCode *target, int len)
++{
++  ptrdiff_t delta = target - (as->mcp - len);
++  lj_assertA(delta == (int32_t)delta, "branch target out of range");
++  return (int32_t)delta;
++}
++
++/* brcl mask,target */
++static void emit_branch(ASMState *as, uint32_t mask, MCode *target)
++{
++  int32_t delta = emit_reldist(as, target, 3);
++  emit_ril(as, S390I_BRCL, (Reg)mask, delta);
++}
++
++#define emit_jmp(as, target)	emit_branch(as, S390CC_ALWAYS, (target))
++
++typedef MCode *MCLabel;
++
++#define emit_label(as)		((as)->mcp)
++
++/* brasl r14,target */
++
++/* -- Constants ----------------------------------------------------------- */
++
++#define emit_canremat(ref)	((ref) <= REF_BASE)
++
++/* Load a 32 bit constant, sign-extended to 64 bits. */
++static void emit_loadi(ASMState *as, Reg r, int32_t i)
++{
++  if (checki16(i))
++    emit_ri(as, S390I_LGHI, r, i);
++  else
++    emit_ril(as, S390I_LGFI, r, i);
++}
++
++/* Load a 64 bit constant. */
++static void emit_loadu64(ASMState *as, Reg r, uint64_t u64)
++{
++  if ((int64_t)u64 == (int64_t)(int32_t)u64) {
++    emit_loadi(as, r, (int32_t)u64);
++  } else if ((u64 >> 32) == 0) {
++    emit_ril(as, S390I_LLILF, r, (int32_t)u64);
++  } else {
++    if ((uint32_t)u64 != 0)
++      emit_ril(as, S390I_IILF, r, (int32_t)u64);
++    emit_ril(as, S390I_LLIHF, r, (int32_t)(u64 >> 32));
++  }
++}
++
++/* Call a C function: brasl if in range, else via r1 (not an arg register). */
++static void emit_call(ASMState *as, ASMFunction target)
++{
++  ptrdiff_t delta = (MCode *)(void *)target - (as->mcp - 3);
++  if (delta == (int32_t)delta) {
++    emit_ril(as, S390I_BRASL, RID_LR, (int32_t)delta);
++  } else {
++    emit_rr(as, S390I_BASR, RID_LR, RID_TMP);
++    emit_loadu64(as, RID_TMP, (uint64_t)(uintptr_t)(void *)target);
++  }
++}
++
++static uint64_t get_k64val(ASMState *as, IRRef ref)
++{
++  IRIns *ir = IR(ref);
++  if (ir->o == IR_KINT64) {
++    return ir_kint64(ir)->u64;
++  } else if (ir->o == IR_KGC) {
++    return (uint64_t)ir_kgc(ir);
++  } else if (ir->o == IR_KPTR || ir->o == IR_KKPTR) {
++    return (uint64_t)ir_kptr(ir);
++  } else {
++    lj_assertA(ir->o == IR_KINT || ir->o == IR_KNULL,
++	       "bad 64 bit const IR op %d", ir->o);
++    return (uint64_t)(int64_t)ir->i;  /* Sign-extend. */
++  }
++}
++
++/* Load a 64 bit constant into a GPR or FPR. */
++static void emit_loadk64(ASMState *as, Reg r, IRIns *ir)
++{
++  uint64_t k = ir_k64(ir)->u64;
++  if (r >= RID_MAX_GPR) {
++    if (k == 0) {
++      emit_rre(as, S390I_LZDR, r, 0);
++    } else {
++      emit_rre(as, S390I_LDGR, r, RID_TMP);
++      emit_loadu64(as, RID_TMP, k);
++    }
++  } else {
++    emit_loadu64(as, r, k);
++  }
++}
++
++/* -- Global state -------------------------------------------------------- */
++
++/* Offset of a global_State field from DISPATCH (RID_DISPATCH). */
++#define dispofs(as, p) \
++  ((int32_t)((intptr_t)(p) - (intptr_t)J2GG(as->J)->dispatch))
++
++#define emit_getgl(as, r, field) \
++  emit_lso(as, S390I_LG, (r), RID_DISPATCH, \
++	   dispofs(as, &J2G(as->J)->field))
++#define emit_setgl(as, r, field) \
++  emit_lso(as, S390I_STG, (r), RID_DISPATCH, \
++	   dispofs(as, &J2G(as->J)->field))
++
++/* The exit handler sets the VM state. */
++#define emit_setvmstate(as, i)		UNUSED(i)
++
++/* -- Moves, loads and stores --------------------------------------------- */
++
++/* Generic move between two regs. */
++static void emit_movrr(ASMState *as, IRIns *ir, Reg dst, Reg src)
++{
++  UNUSED(ir);
++  if (dst < RID_MAX_GPR)
++    emit_rre(as, S390I_LGR, dst, src);
++  else
++    emit_rr(as, S390I_LDR, dst, src);
++}
++
++/* Generic load of register with base and (small) offset address. */
++static void emit_loadofs(ASMState *as, IRIns *ir, Reg r, Reg base,
++			 int32_t ofs)
++{
++  if (r >= RID_MAX_GPR)
++    emit_lso(as, irt_isnum(ir->t) ? S390I_LDY : S390I_LEY, r, base, ofs);
++  else
++    emit_lso(as, irt_is64(ir->t) ? S390I_LG : S390I_LGF, r, base, ofs);
++}
++
++/* Generic store of register with base and (small) offset address. */
++static void emit_storeofs(ASMState *as, IRIns *ir, Reg r, Reg base,
++			  int32_t ofs)
++{
++  if (r >= RID_MAX_GPR)
++    emit_lso(as, irt_isnum(ir->t) ? S390I_STDY : S390I_STEY, r, base, ofs);
++  else
++    emit_lso(as, irt_is64(ir->t) ? S390I_STG : S390I_STY, r, base, ofs);
++}
++
++/* Add offset to pointer. */
++static void emit_addptr(ASMState *as, Reg r, int32_t ofs)
++{
++  if (ofs) {
++    if (checkd20(ofs) && r != RID_R0)
++      emit_lso(as, S390I_LAY, r, r, ofs);  /* Leaves the condition code. */
++    else
++      emit_ril(as, S390I_AGFI, r, ofs);
++  }
++}
++
++#define emit_spsub(as, ofs)	emit_addptr(as, RID_SP, -(ofs))
+diff --git a/src/lj_ffrecord.c b/src/lj_ffrecord.c
+index 41dee1ca..19a295c9 100644
+--- a/src/lj_ffrecord.c
++++ b/src/lj_ffrecord.c
+@@ -588,7 +588,7 @@ static void LJ_FASTCALL recff_getfenv(jit_State *J, RecordFFData *rd)
+ 
+ static void LJ_FASTCALL recff_next(jit_State *J, RecordFFData *rd)
+ {
+-#if LJ_BE
++#if LJ_BE && !LJ_TARGET_S390X
+   /* YAGNI: Disabled on big-endian due to issues with lj_vm_next,
+   ** IR_HIOP, RID_RETLO/RID_RETHI and ra_destpair.
+   */
+diff --git a/src/lj_ir.c b/src/lj_ir.c
+index 02d6f16a..5b345d0a 100644
+--- a/src/lj_ir.c
++++ b/src/lj_ir.c
+@@ -57,6 +57,13 @@ IRTDEF(IRTSIZE)
+   0
+ };
+ 
++#if LJ_ABI_XPLINK
++/* Traces call ldexp() through a C function (see lj_vmmath.c). The
++** IRCALL_ldexp id is unaffected: ## does not expand macros.
++*/
++#define ldexp	lj_vm_cldexp
++#endif
++
+ /* C call info for CALL* instructions. */
+ LJ_DATADEF const CCallInfo lj_ir_callinfo[] = {
+ #define IRCALLCI(cond, name, nargs, kind, type, flags) \
+@@ -64,6 +71,9 @@ LJ_DATADEF const CCallInfo lj_ir_callinfo[] = {
+     (nargs)|(CCI_CALL_##kind)|(IRT_##type<<CCI_OTSHIFT)|(flags) },
+ IRCALLDEF(IRCALLCI)
+ #undef IRCALLCI
++#if LJ_ABI_XPLINK
++#undef ldexp
++#endif
+   { NULL, 0 }
+ };
+ 
+diff --git a/src/lj_jit.h b/src/lj_jit.h
+index af50e5c1..8b6d9c47 100644
+--- a/src/lj_jit.h
++++ b/src/lj_jit.h
+@@ -166,6 +166,8 @@ typedef enum {
+ /* Machine code type. */
+ #if LJ_TARGET_X86ORX64
+ typedef uint8_t MCode;
++#elif LJ_TARGET_S390X
++typedef uint16_t MCode;	/* Instructions are 2, 4 or 6 bytes. */
+ #else
+ typedef uint32_t MCode;
+ #endif
+diff --git a/src/lj_mcode.c b/src/lj_mcode.c
+index e88651f2..1e340809 100644
+--- a/src/lj_mcode.c
++++ b/src/lj_mcode.c
+@@ -111,8 +111,12 @@ static void mcode_setprot(jit_State *J, void *p, size_t sz, DWORD prot)
+ #include <sys/mman.h>
+ 
+ #ifndef MAP_ANONYMOUS
++#if LJ_TARGET_ZOS
++#define MAP_ANONYMOUS	32	/* Only defined with _XPLATFORM_SOURCE. */
++#else
+ #define MAP_ANONYMOUS	MAP_ANON
+ #endif
++#endif
+ 
+ /* Check for macOS hardened runtime. */
+ #if defined(LUAJIT_ENABLE_OSX_HRT) && LUAJIT_SECURITY_MCODE != 0 && defined(MAP_JIT) && __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 110000
+@@ -298,7 +302,11 @@ static void *mcode_alloc(jit_State *J, size_t sz)
+   uintptr_t hint;
+   int i = 0, j;
+   if (!J->mcmin)  /* Place initial range near the interpreter code. */
++#if LJ_ABI_XPLINK
++    mcode_setrange(J, (uintptr_t)LJ_VMCODE(lj_vm_exit_handler));
++#else
+     mcode_setrange(J, (uintptr_t)(void *)lj_vm_exit_handler);
++#endif
+   else if (!J->mcmax)  /* Switch to a new range (already flushed). */
+     goto newrange;
+   /* First try a contiguous area below the last one (if in range). */
+diff --git a/src/lj_record.c b/src/lj_record.c
+index 6afe2035..d6a4d10b 100644
+--- a/src/lj_record.c
++++ b/src/lj_record.c
+@@ -675,7 +675,7 @@ static void rec_loop_jit(jit_State *J, TraceNo lnk, LoopEvent ev)
+ /* Record ITERN. */
+ static LoopEvent rec_itern(jit_State *J, BCReg ra, BCReg rb)
+ {
+-#if LJ_BE
++#if LJ_BE && !LJ_TARGET_S390X
+   /* YAGNI: Disabled on big-endian due to issues with lj_vm_next,
+   ** IR_HIOP, RID_RETLO/RID_RETHI and ra_destpair.
+   */
+diff --git a/src/lj_snap.c b/src/lj_snap.c
+index 7611068f..859b66c9 100644
+--- a/src/lj_snap.c
++++ b/src/lj_snap.c
+@@ -809,6 +809,8 @@ static void snap_restoredata(jit_State *J, GCtrace *T, ExitState *ex,
+ 	  *(float *)dst = (float)*(double *)src;
+ 	  return;
+ 	}
++#elif LJ_TARGET_S390X
++	/* Short floats are in the left half of the FPR. */
+ #else
+ 	if (LJ_BE && sz == 4) src++;
+ #endif
+@@ -816,7 +818,7 @@ static void snap_restoredata(jit_State *J, GCtrace *T, ExitState *ex,
+ #endif
+       {
+ 	src = (int32_t *)&ex->gpr[r-RID_MIN_GPR];
+-	if (LJ_64 && LJ_BE && sz == 4) src++;
++	if (LJ_64 && LJ_BE && sz <= 4) src++;
+       }
+     }
+   }
+diff --git a/src/lj_target_s390x.h b/src/lj_target_s390x.h
+index dfd395d9..8204cd05 100644
+--- a/src/lj_target_s390x.h
++++ b/src/lj_target_s390x.h
+@@ -16,7 +16,7 @@
+   _(F4) _(F5) _(F6) _(F7) \
+   _(F8) _(F9) _(F10) _(F11) \
+   _(F12) _(F13) _(F14) _(F15)
+-// TODO: VREG?
++#define VRIDDEF(_)
+ 
+ #define RIDENUM(name)	RID_##name,
+ 
+@@ -24,41 +24,88 @@ enum {
+   GPRDEF(RIDENUM)		/* General-purpose registers (GPRs). */
+   FPRDEF(RIDENUM)		/* Floating-point registers (FPRs). */
+   RID_MAX,
++  RID_TMP = RID_R1,		/* Scratch register (not r0: r0 as base = 0). */
+ 
+-  /* Calling conventions. */
++  /* Calling conventions (as seen by trace code, see vm_s390x.dasc). */
+   RID_SP = RID_R15,
++  RID_LR = RID_R14,
+   RID_RET = RID_R2,
++  RID_RETLO = RID_R2,
++  RID_RETHI = RID_R3,
+   RID_FPRET = RID_F0,
+ 
+   /* These definitions must match with the *.dasc file(s): */
+-  RID_BASE = RID_R7,		/* Interpreter BASE. */
++  RID_BASE = RID_R13,		/* Interpreter BASE. */
+   RID_LPC = RID_R9,		/* Interpreter PC. */
+   RID_DISPATCH = RID_R10,	/* Interpreter DISPATCH table. */
+ 
+   /* Register ranges [min, max) and number of registers. */
+   RID_MIN_GPR = RID_R0,
++  RID_MAX_GPR = RID_R15+1,
+   RID_MIN_FPR = RID_F0,
+-  RID_MAX_GPR = RID_MIN_FPR,
+-  RID_MAX_FPR = RID_MAX,
++  RID_MAX_FPR = RID_F15+1,
+   RID_NUM_GPR = RID_MAX_GPR - RID_MIN_GPR,
+-  RID_NUM_FPR = RID_MAX_FPR - RID_MIN_FPR,
++  RID_NUM_FPR = RID_MAX_FPR - RID_MIN_FPR
+ };
+ 
++#define RID_NUM_KREF		RID_NUM_GPR
++#define RID_MIN_KREF		RID_R0
++
+ /* -- Register sets ------------------------------------------------------- */
+ 
++/* r0 cannot be a base or index register, r1 is the scratch register,
++** r10 holds DISPATCH, r14 is the link register for calls to the VM and
++** r15 is the stack pointer.
++*/
++#define RSET_FIXED \
++  (RID2RSET(RID_R0)|RID2RSET(RID_TMP)|RID2RSET(RID_DISPATCH)|\
++   RID2RSET(RID_LR)|RID2RSET(RID_SP))
++#define RSET_GPR	(RSET_RANGE(RID_MIN_GPR, RID_MAX_GPR) - RSET_FIXED)
++#define RSET_FPR	RSET_RANGE(RID_MIN_FPR, RID_MAX_FPR)
++#define RSET_ALL	(RSET_GPR|RSET_FPR)
++#define RSET_INIT	RSET_ALL
++
++/* Trace code calls C functions through the VM (lj_vm_xpcall on z/OS),
++** which clobbers r0-r5 and r14 and preserves r6-r13, like the ELF ABI.
++** f0-f7 are volatile, f8-f15 are preserved.
++*/
++/* r0/r1 are also clobbered by calls, but they are fixed (never allocated). */
++#define RSET_SCRATCH_GPR	RSET_RANGE(RID_R2, RID_R5+1)
++#define RSET_SCRATCH_FPR	RSET_RANGE(RID_F0, RID_F7+1)
++#define RSET_SCRATCH		(RSET_SCRATCH_GPR|RSET_SCRATCH_FPR)
++#define REGARG_FIRSTGPR		RID_R2
++#define REGARG_LASTGPR		RID_R6
++#define REGARG_NUMGPR		5
++#define REGARG_FIRSTFPR		RID_F0
++#define REGARG_LASTFPR		RID_F6
++#define REGARG_NUMFPR		4
++
+ /* -- Spill slots --------------------------------------------------------- */
+ 
+ /* Spill slots are 32 bit wide. An even/odd pair is used for FPRs.
+ **
+ ** SPS_FIXED: Available fixed spill slots in interpreter frame.
+ ** This definition must match with the *.dasc file(s).
+-**
+ ** SPS_FIRST: First spill slot for general use. Reserve min. two 32 bit slots.
++** SPOFS_TMP: Offset of the temporary slot from sp.
++**
++** z/OS: the 160 byte ELF register save area at the bottom of the
++** interpreter frame is unused: C functions are called through lj_vm_xpcall,
++** whose XPLINK frame is below sp. Slots 0-39 are sp+0..159, TMP is slot 0.
++**
++** Linux: sp+0..159 is the register save area of called C functions, so
++** slots 0-39 are never used (as on PPC, slots below SPS_FIRST). TMP is
++** SAVE_TMP (sp+160, slots 40-41). Traces that spill grow their frame.
+ */
+-#define SPS_FIXED	2
++#if LJ_TARGET_ZOS
++#define SPS_FIXED	40
+ #define SPS_FIRST	2
+-
+ #define SPOFS_TMP	0
++#else
++#define SPS_FIXED	42
++#define SPS_FIRST	42
++#define SPOFS_TMP	160
++#endif
+ 
+ #define sps_scale(slot)		(4 * (int32_t)(slot))
+ #define sps_align(slot)		(((slot) - SPS_FIXED + 1) & ~1)
+@@ -68,13 +115,235 @@ enum {
+ /* This definition must match with the *.dasc file(s). */
+ typedef struct {
+   lua_Number fpr[RID_NUM_FPR];	/* Floating-point registers. */
+-  int32_t gpr[RID_NUM_GPR];	/* General-purpose registers. */
++  intptr_t gpr[RID_NUM_GPR];	/* General-purpose registers. */
+   int32_t spill[256];		/* Spill slots. */
+ } ExitState;
+ 
+-#define EXITSTUB_SPACING        4
+-#define EXITSTUBS_PER_GROUP     32
++/* Highest exit + 1 indicates stack check. */
++#define EXITSTATE_CHECKEXIT	1
++
++/* Exit stubs are per trace and follow the trace code (after padding with
++** nops): an 8 halfword head (lgr r1,r14; lgfi r0,traceno; brasl r14,
++** ->vm_exit_handler), then one 4 byte stub per exit (bras r14,<head).
++** See asm_exitstub_setup().
++*/
++static LJ_AINLINE uint16_t *exitstub_trace_addr_(uint16_t *p, uint32_t exitno)
++{
++  while (*p == 0x0700) p++;  /* Skip nops (bcr 0,0). */
++  return p + 8 + 2*exitno;
++}
++/* Avoid dependence on lj_jit.h if only including lj_target.h. */
++#define exitstub_trace_addr(T, exitno) \
++  exitstub_trace_addr_((uint16_t *)((char *)(T)->mcode + (T)->szmcode), (exitno))
+ 
+ /* -- Instructions -------------------------------------------------------- */
+ 
++/* Instructions are 2, 4 or 6 bytes long. An S390Ins holds the opcode bits of
++** an instruction left-aligned in 48 bits; the length follows from the two
++** high bits of the first byte. Operand fields are ORed in by lj_emit_s390x.h.
++*/
++typedef uint64_t S390Ins;
++
++#define S390I_RR(op)	((S390Ins)(op) << 40)
++#define S390I_RRE(op)	((S390Ins)(op) << 32)
++#define S390I_RI(op)	((S390Ins)((op) >> 4) << 40 | (S390Ins)((op) & 15) << 32)
++#define S390I_RIL(op)	S390I_RI(op)
++#define S390I_RX(op)	((S390Ins)(op) << 40)
++#define S390I_RXY(op)	((S390Ins)((op) >> 8) << 40 | (S390Ins)((op) & 255))
++
++/* Condition code masks for BRC/BRCL. */
++#define S390CC_O	1
++#define S390CC_H	2	/* High (signed >, unsigned >, FP >). */
++#define S390CC_L	4	/* Low (<). */
++#define S390CC_E	8	/* Equal. */
++#define S390CC_NE	(S390CC_O|S390CC_H|S390CC_L)
++#define S390CC_LE	(S390CC_L|S390CC_E)
++#define S390CC_HE	(S390CC_H|S390CC_E)
++#define S390CC_ALWAYS	15
++
++/* RR: op r1,r2 */
++#define S390I_LR	S390I_RR(0x18)
++#define S390I_LTR	S390I_RR(0x12)
++#define S390I_LCR	S390I_RR(0x13)
++#define S390I_AR	S390I_RR(0x1a)
++#define S390I_SR	S390I_RR(0x1b)
++#define S390I_NR	S390I_RR(0x14)
++#define S390I_OR	S390I_RR(0x16)
++#define S390I_XR	S390I_RR(0x17)
++#define S390I_CR	S390I_RR(0x19)
++#define S390I_CLR	S390I_RR(0x15)
++#define S390I_BASR	S390I_RR(0x0d)
++#define S390I_BCR	S390I_RR(0x07)
++#define S390I_LDR	S390I_RR(0x28)
++
++/* RRE: op r1,r2 */
++#define S390I_LGR	S390I_RRE(0xb904)
++#define S390I_LTGR	S390I_RRE(0xb902)
++#define S390I_LCGR	S390I_RRE(0xb903)
++#define S390I_LPGR	S390I_RRE(0xb900)
++#define S390I_AGR	S390I_RRE(0xb908)
++#define S390I_SGR	S390I_RRE(0xb909)
++#define S390I_MSGR	S390I_RRE(0xb90c)
++#define S390I_MSGFR	S390I_RRE(0xb91c)
++#define S390I_LOCR	S390I_RRE(0xb9f2)
++#define S390I_LOCGR	S390I_RRE(0xb9e2)
++#define S390I_MSR	S390I_RRE(0xb252)
++#define S390I_LGFR	S390I_RRE(0xb914)
++#define S390I_LLGFR	S390I_RRE(0xb916)
++#define S390I_LGBR	S390I_RRE(0xb906)
++#define S390I_LGHR	S390I_RRE(0xb907)
++#define S390I_LLGCR	S390I_RRE(0xb984)
++#define S390I_LLGHR	S390I_RRE(0xb985)
++#define S390I_NGR	S390I_RRE(0xb980)
++#define S390I_OGR	S390I_RRE(0xb981)
++#define S390I_XGR	S390I_RRE(0xb982)
++#define S390I_CGR	S390I_RRE(0xb920)
++#define S390I_CLGR	S390I_RRE(0xb921)
++#define S390I_LRVR	S390I_RRE(0xb91f)
++#define S390I_LRVGR	S390I_RRE(0xb90f)
++#define S390I_LDGR	S390I_RRE(0xb3c1)
++#define S390I_LGDR	S390I_RRE(0xb3cd)
++#define S390I_ADBR	S390I_RRE(0xb31a)
++#define S390I_SDBR	S390I_RRE(0xb31b)
++#define S390I_MDBR	S390I_RRE(0xb31c)
++#define S390I_DDBR	S390I_RRE(0xb31d)
++#define S390I_CDBR	S390I_RRE(0xb319)
++#define S390I_LCDBR	S390I_RRE(0xb313)
++#define S390I_LPDBR	S390I_RRE(0xb310)
++#define S390I_LTDBR	S390I_RRE(0xb312)
++#define S390I_SQDBR	S390I_RRE(0xb315)
++#define S390I_LDEBR	S390I_RRE(0xb304)
++#define S390I_LEDBR	S390I_RRE(0xb344)
++#define S390I_CDFBR	S390I_RRE(0xb395)
++#define S390I_CDGBR	S390I_RRE(0xb3a5)
++#define S390I_LZDR	S390I_RRE(0xb375)
++#define S390I_CEFBR	S390I_RRE(0xb394)
++#define S390I_CEGBR	S390I_RRE(0xb3a4)
++
++/* RRF-e with m3 (rounding mode), m4 = 0 (z196 logical conversions). */
++#define S390I_CDLFBR	S390I_RRE(0xb391)
++#define S390I_CDLGBR	S390I_RRE(0xb3a1)
++#define S390I_CELFBR	S390I_RRE(0xb390)
++#define S390I_CELGBR	S390I_RRE(0xb3a0)
++#define S390I_CFEBR	S390I_RRE(0xb398)
++#define S390I_CGEBR	S390I_RRE(0xb3a8)
++
++/* RRF-e: op r1,m3,r2 (m3 = rounding mode). */
++#define S390I_CFDBR	S390I_RRE(0xb399)
++#define S390I_CGDBR	S390I_RRE(0xb3a9)
++#define S390I_FIDBR	S390I_RRE(0xb35f)
++
++/* RRF-a (distinct operands, z196): op r1,r2,r3 */
++#define S390I_ARK	S390I_RRE(0xb9f8)
++#define S390I_AGRK	S390I_RRE(0xb9e8)
++#define S390I_SRK	S390I_RRE(0xb9f9)
++#define S390I_SGRK	S390I_RRE(0xb9e9)
++#define S390I_NRK	S390I_RRE(0xb9f4)
++#define S390I_NGRK	S390I_RRE(0xb9e4)
++#define S390I_ORK	S390I_RRE(0xb9f6)
++#define S390I_OGRK	S390I_RRE(0xb9e6)
++#define S390I_XRK	S390I_RRE(0xb9f7)
++#define S390I_XGRK	S390I_RRE(0xb9e7)
++
++/* RI: op r1,i16 (RI-c: op m1,ri16) */
++#define S390I_LHI	S390I_RI(0xa78)
++#define S390I_LGHI	S390I_RI(0xa79)
++#define S390I_AHI	S390I_RI(0xa7a)
++#define S390I_AGHI	S390I_RI(0xa7b)
++#define S390I_MHI	S390I_RI(0xa7c)
++#define S390I_MGHI	S390I_RI(0xa7d)
++#define S390I_CHI	S390I_RI(0xa7e)
++#define S390I_CGHI	S390I_RI(0xa7f)
++#define S390I_TMLL	S390I_RI(0xa71)
++#define S390I_BRC	S390I_RI(0xa74)
++#define S390I_BRAS	S390I_RI(0xa75)
++
++/* RIL: op r1,i32 (RIL-b/c: op r1/m1,ri32) */
++#define S390I_LARL	S390I_RIL(0xc00)
++#define S390I_LGFI	S390I_RIL(0xc01)
++#define S390I_BRCL	S390I_RIL(0xc04)
++#define S390I_BRASL	S390I_RIL(0xc05)
++#define S390I_XILF	S390I_RIL(0xc07)
++#define S390I_IIHF	S390I_RIL(0xc08)
++#define S390I_IILF	S390I_RIL(0xc09)
++#define S390I_NIHF	S390I_RIL(0xc0a)
++#define S390I_NILF	S390I_RIL(0xc0b)
++#define S390I_OIHF	S390I_RIL(0xc0c)
++#define S390I_OILF	S390I_RIL(0xc0d)
++#define S390I_LLIHF	S390I_RIL(0xc0e)
++#define S390I_LLILF	S390I_RIL(0xc0f)
++#define S390I_MSGFI	S390I_RIL(0xc20)
++#define S390I_MSFI	S390I_RIL(0xc21)
++#define S390I_AGFI	S390I_RIL(0xc28)
++#define S390I_AFI	S390I_RIL(0xc29)
++#define S390I_CGFI	S390I_RIL(0xc2c)
++#define S390I_CFI	S390I_RIL(0xc2d)
++#define S390I_CLGFI	S390I_RIL(0xc2e)
++#define S390I_CLFI	S390I_RIL(0xc2f)
++#define S390I_LGRL	S390I_RIL(0xc48)
++
++/* RX: op r1,d12(x2,b2) */
++#define S390I_LA	S390I_RX(0x41)
++#define S390I_LD	S390I_RX(0x68)
++#define S390I_STD	S390I_RX(0x60)
++
++/* RXY: op r1,d20(x2,b2). RXE (ADB etc.) has the same layout with dh = 0. */
++#define S390I_LG	S390I_RXY(0xe304)
++#define S390I_LTG	S390I_RXY(0xe302)
++#define S390I_LGF	S390I_RXY(0xe314)
++#define S390I_LGH	S390I_RXY(0xe315)
++#define S390I_LLGF	S390I_RXY(0xe316)
++#define S390I_LGB	S390I_RXY(0xe377)
++#define S390I_LLGC	S390I_RXY(0xe390)
++#define S390I_LLGH	S390I_RXY(0xe391)
++#define S390I_LY	S390I_RXY(0xe358)
++#define S390I_LT	S390I_RXY(0xe312)
++#define S390I_LB	S390I_RXY(0xe376)
++#define S390I_LHY	S390I_RXY(0xe378)
++#define S390I_LLC	S390I_RXY(0xe394)
++#define S390I_LLH	S390I_RXY(0xe395)
++#define S390I_STG	S390I_RXY(0xe324)
++#define S390I_STY	S390I_RXY(0xe350)
++#define S390I_STHY	S390I_RXY(0xe370)
++#define S390I_STCY	S390I_RXY(0xe372)
++#define S390I_LAY	S390I_RXY(0xe371)
++#define S390I_AG	S390I_RXY(0xe308)
++#define S390I_SG	S390I_RXY(0xe309)
++#define S390I_MSG	S390I_RXY(0xe30c)
++#define S390I_CG	S390I_RXY(0xe320)
++#define S390I_CLG	S390I_RXY(0xe321)
++#define S390I_NG	S390I_RXY(0xe380)
++#define S390I_OG	S390I_RXY(0xe381)
++#define S390I_XG	S390I_RXY(0xe382)
++#define S390I_AY	S390I_RXY(0xe35a)
++#define S390I_SY	S390I_RXY(0xe35b)
++#define S390I_MSY	S390I_RXY(0xe351)
++#define S390I_CY	S390I_RXY(0xe359)
++#define S390I_NY	S390I_RXY(0xe354)
++#define S390I_OY	S390I_RXY(0xe356)
++#define S390I_XY	S390I_RXY(0xe357)
++#define S390I_LDY	S390I_RXY(0xed65)
++#define S390I_STDY	S390I_RXY(0xed67)
++#define S390I_LEY	S390I_RXY(0xed64)
++#define S390I_STEY	S390I_RXY(0xed66)
++#define S390I_ADB	S390I_RXY(0xed1a)
++#define S390I_SDB	S390I_RXY(0xed1b)
++#define S390I_MDB	S390I_RXY(0xed1c)
++#define S390I_DDB	S390I_RXY(0xed1d)
++#define S390I_CDB	S390I_RXY(0xed19)
++
++/* RSY: op r1,r3,d20(b2) */
++#define S390I_SLLG	S390I_RXY(0xeb0d)
++#define S390I_SRLG	S390I_RXY(0xeb0c)
++#define S390I_SRAG	S390I_RXY(0xeb0a)
++#define S390I_RLLG	S390I_RXY(0xeb1c)
++#define S390I_RLL	S390I_RXY(0xeb1d)
++#define S390I_SLLK	S390I_RXY(0xebdf)
++#define S390I_SRLK	S390I_RXY(0xebde)
++#define S390I_SRAK	S390I_RXY(0xebdc)
++#define S390I_LMG	S390I_RXY(0xeb04)
++#define S390I_STMG	S390I_RXY(0xeb24)
++/* RIE-f: ec r1 r2 i3 i4 i5 59. */
++#define S390I_RISBGN	((S390Ins)0xec << 40 | 0x59)
++
+ #endif
+diff --git a/src/lj_vm.h b/src/lj_vm.h
+index 3f2eb58d..c222b701 100644
+--- a/src/lj_vm.h
++++ b/src/lj_vm.h
+@@ -59,9 +59,22 @@ LJ_ASMF void lj_vm_callhook(void);
+ LJ_ASMF void lj_vm_profhook(void);
+ LJ_ASMF void lj_vm_IITERN(void);
+ 
++#if LJ_ABI_XPLINK
++LJ_FUNC double lj_vm_cldexp(double x, int e);
++#endif
++
+ /* Trace exit handling. */
++#if LJ_ABI_XPLINK
++/* Code entries on z/OS: use LJ_VMCODE() to get the code address. */
++LJ_ASMF void lj_vm_exit_handler(void);
++LJ_ASMF void lj_vm_exit_interp(void);
++/* C calls from traces go through the VM's XPLINK call trampolines. */
++LJ_ASMF void lj_vm_xpcall(void);
++LJ_ASMF void lj_vm_xpcall_f(void);
++#else
+ LJ_ASMF char lj_vm_exit_handler[];
+ LJ_ASMF char lj_vm_exit_interp[];
++#endif
+ 
+ /* Internal math helper functions. */
+ #if LJ_TARGET_PPC || LJ_TARGET_ARM64 || (LJ_TARGET_MIPS && LJ_ABI_SOFTFP) || \
+diff --git a/src/lj_vmmath.c b/src/lj_vmmath.c
+index 59f87240..9f6ae37a 100644
+--- a/src/lj_vmmath.c
++++ b/src/lj_vmmath.c
+@@ -18,6 +18,18 @@ int64_t (*lj_vm_num2i64_ptr)(double x) = lj_vm_num2i64;
+ uint64_t (*lj_vm_num2u64_ptr)(double x) = lj_vm_num2u64;
+ #endif
+ 
++#if LJ_ABI_XPLINK
++/* The C runtime's ldexp() checks its caller's PPA1 for the FP mode. The
++** interpreter and traces have none, so they call it through this C
++** function. It must not tail-call ldexp().
++*/
++double lj_vm_cldexp(double x, int e)
++{
++  volatile double y = ldexp(x, e);
++  return y;
++}
++#endif
++
+ /* -- Wrapper functions --------------------------------------------------- */
+ 
+ #if LJ_TARGET_X86 && __ELF__ && __PIC__
+diff --git a/src/vm_s390x.dasc b/src/vm_s390x.dasc
+index 4ae164c6..f39d4307 100644
+--- a/src/vm_s390x.dasc
++++ b/src/vm_s390x.dasc
+@@ -214,10 +214,10 @@
+ |.endmacro
+ |.else
+ |.macro ccall, name
+-|  ccall name
++|  brasl r14, extern name
+ |.endmacro
+ |.macro ccall_f, name
+-|  ccall name
++|  brasl r14, extern name
+ |.endmacro
+ |.macro ccallr, reg
+ |  basr r14, reg
+@@ -246,6 +246,20 @@
+ |
+ |//-----------------------------------------------------------------------
+ |
++|// Decrement hashed hotcount and trigger trace recorder if zero.
++|// Clobbers reg and TMPR0.
++|.macro hotcount, reg, delta, target
++|  llgfr reg, PC
++|  srl reg, 1
++|  nilf reg, HOTCOUNT_PCMASK
++|  llgh TMPR0, GG_DISP2HOT(reg, DISPATCH)
++|  ahi TMPR0, -delta
++|  sthy TMPR0, GG_DISP2HOT(reg, DISPATCH)
++|  jgl target			// Far: the handlers are > 64KB away.
++|.endmacro
++|.macro hotloop, reg; hotcount reg, HOTCOUNT_LOOP, ->vm_hotloop; .endmacro
++|.macro hotcall, reg; hotcount reg, HOTCOUNT_CALL, ->vm_hotcall; .endmacro
++|
+ |// Macros to clear or set tags.
+ |.macro cleartp, reg
+ |  nihf reg, 0x7fff
+@@ -314,7 +328,7 @@
+ |// Set current VM state.
+ |.macro set_vmstate, st
+ |  lghi TMPR1, ~LJ_VMST_..st
+-|  stg TMPR1, DISPATCH_GL(vmstate)(DISPATCH)
++|  sty TMPR1, DISPATCH_GL(vmstate)(DISPATCH)	// int32_t
+ |.endmacro
+ |
+ |// Synthesize binary floating-point constants.
+@@ -453,7 +467,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  lg L:RB, SAVE_L
+   |  lg GL:RB, L:RB->glref
+   |  lghi TMPR1, ~LJ_VMST_C
+-  |  stg TMPR1, GL:RB->vmstate
++  |  sty TMPR1, GL:RB->vmstate
+   |  j ->vm_leave_unw
+   |
+   |->vm_unwind_ff:			// Unwind C stack, return from ff pcall.
+@@ -465,7 +479,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  lghi RD, 1+1			// Really 1+2 results, incr. later.
+   |  lg BASE, L:RB->base
+   |  lg DISPATCH, L:RB->glref		// Setup pointer to dispatch table.
+-  |  la DISPATCH, GG_G2DISP(DISPATCH)
++  |  agfi DISPATCH, GG_G2DISP
+   |  lg PC, -8(BASE)			// Fetch PC of previous frame.
+   |  load_false RA
+   |  lg RB, 0(BASE)
+@@ -526,7 +540,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  lghi RD, 0
+   |  la KBASE, CFRAME_RESUME(sp)
+   |  lg DISPATCH, L:RB->glref		// Setup pointer to dispatch table.
+-  |  aghi DISPATCH, GG_G2DISP
++  |  agfi DISPATCH, GG_G2DISP
+   |  stg RD, SAVE_PC			// Any value outside of bytecode is ok.
+   |  stg RD, SAVE_CFRAME
+   |  st RD, SAVE_NRES
+@@ -573,7 +587,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  lg KBASE, L:RB->cframe		// Add our C frame to cframe chain.
+   |  stg KBASE, SAVE_CFRAME
+   |  stg L:RB, SAVE_PC			// Any value outside of bytecode is ok.
+-  |  aghi DISPATCH, GG_G2DISP
++  |  agfi DISPATCH, GG_G2DISP
+   |  stg sp, L:RB->cframe
+   |
+   |2: // Entry point for vm_resume/vm_cpcall (RA = base, RB = L, PC = ftype).
+@@ -610,7 +624,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  lghi TMPR0, 0
+   |  st TMPR0, SAVE_ERRF		// No error function.
+   |  st KBASE, SAVE_NRES		// Neg. delta means cframe w/o frame.
+-  |   aghi DISPATCH, GG_G2DISP
++  |   agfi DISPATCH, GG_G2DISP
+   |  // Handler may change cframe_nres(L->cframe) or cframe_errfunc(L->cframe).
+   |
+   |  lg KBASE, L:RB->cframe		// Add our C frame to cframe chain.
+@@ -2056,8 +2070,20 @@ static void build_subroutines(BuildCtx *ctx)
+   |//-----------------------------------------------------------------------
+   |
+   |->vm_record:				// Dispatch target for recording phase.
+-  |  stg r0, 0
+-  |  stg r0, 0
++  |.if JIT
++  |  llgc RD, (DISPATCH_GL(hookmask))(DISPATCH)
++  |  tmll RD, HOOK_VMEVENT		// No recording while in vmevent.
++  |  jne >5
++  |  // Decrement the hookcount for consistency, but always do the call.
++  |  tmll RD, HOOK_ACTIVE
++  |  jne >1
++  |  tmll RD, LUA_MASKLINE|LUA_MASKCOUNT
++  |  je >1
++  |  ly TMPR0, (DISPATCH_GL(hookcount))(DISPATCH)
++  |  ahi TMPR0, -1
++  |  sty TMPR0, (DISPATCH_GL(hookcount))(DISPATCH)
++  |  j >1
++  |.endif
+   |
+   |->vm_rethook:			// Dispatch target for return hooks.
+   |  llgc RD, (DISPATCH_GL(hookmask))(DISPATCH)
+@@ -2101,8 +2127,24 @@ static void build_subroutines(BuildCtx *ctx)
+   |  stg r0, 0
+   |
+   |->vm_hotloop:			// Hot loop counter underflow.
+-  |  stg r0, 0
+-  |  stg r0, 0
++  |.if JIT
++  |  lg LFUNC:RB, -16(BASE)		// Same as curr_topL(L).
++  |  cleartp LFUNC:RB
++  |  lg RB, LFUNC:RB->pc
++  |  llgc RD, (PC2PROTO(framesize))(RB)
++  |  sllg RD, RD, 3
++  |  lay RD, -8(RD, BASE)
++  |  lg L:RB, SAVE_L
++  |  stg BASE, L:RB->base
++  |  stg RD, L:RB->top
++  |  lgr CARG2, PC
++  |  lgr CARG1, DISPATCH
++  |  agfi CARG1, GG_DISP2J
++  |  stg L:RB, (DISPATCH_J(L))(DISPATCH)
++  |  stg PC, SAVE_PC
++  |  ccall lj_trace_hot			// (jit_State *J, const BCIns *pc)
++  |  j <3
++  |.endif
+   |
+   |->vm_callhook:			// Dispatch target for call hooks.
+   |  stg PC, SAVE_PC
+@@ -2141,8 +2183,60 @@ static void build_subroutines(BuildCtx *ctx)
+   |  br RB
+   |
+   |->cont_stitch:			// Trace stitching.
+-  |  stg r0, 0
+-  |  stg r0, 0
++  |.if JIT
++  |  // BASE = base, RC = result, RB = mbase
++  |  lg TRACE:ITYPE, -40(RB)		// Save previous trace.
++  |  cleartp TRACE:ITYPE
++  |  llgf RD, SAVE_MULTRES
++  |  llgc RA, PC_RA
++  |  sllg RA, RA, 3
++  |  agr RA, BASE			// Call base.
++  |  ahi RD, -1
++  |  je >2
++  |1:  // Move results down.
++  |  lg RB, 0(RC)
++  |  stg RB, 0(RA)
++  |  la RC, 8(RC)
++  |  la RA, 8(RA)
++  |  ahi RD, -1
++  |  jne <1
++  |2:
++  |  llgc RC, PC_RA
++  |  llgc RB, PC_RB
++  |  agr RC, RB
++  |  sllg RC, RC, 3
++  |  lay RC, -8(RC, BASE)
++  |3:
++  |  clgr RC, RA
++  |  jh >9				// More results wanted?
++  |
++  |  ltgr TRACE:ITYPE, TRACE:ITYPE
++  |  jge ->cont_nop
++  |  llgh RB, TRACE:ITYPE->traceno
++  |  llgh RD, TRACE:ITYPE->link
++  |  cr RD, RB
++  |  jge ->cont_nop			// Blacklisted.
++  |  ltr RD, RD
++  |  jgne =>BC_JLOOP			// Jump to stitched trace.
++  |
++  |  // Stitch a new trace to the previous trace.
++  |  sty RB, (DISPATCH_J(exitno))(DISPATCH)
++  |  lg L:RB, SAVE_L
++  |  stg BASE, L:RB->base
++  |  lgr CARG2, PC
++  |  lgr CARG1, DISPATCH
++  |  agfi CARG1, GG_DISP2J
++  |  stg L:RB, (DISPATCH_J(L))(DISPATCH)
++  |  ccall lj_dispatch_stitch	// (jit_State *J, const BCIns *pc)
++  |  lg BASE, L:RB->base
++  |  jg ->cont_nop
++  |
++  |9:  // Fill up results with nil.
++  |  lghi TMPR0, LJ_TNIL
++  |  stg TMPR0, 0(RA)
++  |  la RA, 8(RA)
++  |  j <3
++  |.endif
+   |
+   |->vm_profhook:			// Dispatch target for profiler hook.
+   |  stg r0, 0
+@@ -2152,14 +2246,131 @@ static void build_subroutines(BuildCtx *ctx)
+   |//-- Trace exit handler -------------------------------------------------
+   |//-----------------------------------------------------------------------
+   |
+-  |// Called from an exit stub with the exit number on the stack.
+-  |// The 16 bit exit number is stored with two (sign-extended) push imm8.
++  |// Called from the exit stubs of a trace (see asm_exitstub_setup):
++  |// r0 = trace number, r1 = return address of the exit stub (stub i is at
++  |// stubs+4*i, so r1 = stubs+4*i+4), r14 = stubs (address of exit stub 0).
++  |// The ExitState (FPRs, GPRs) is stored right below the trace's sp, so its
++  |// spill slots are the trace's stack frame. Below it is the 160 byte
++  |// register save area for the C call.
++  |.define EXIT_FPR,	160		// ExitState.fpr[16]
++  |.define EXIT_GPR,	288		// ExitState.gpr[16]
++  |.define EXIT_FRAME,	416
+   |->vm_exit_handler:
+-  |  stg r0, 0
+-  |  stg r0, 0
++  |.if JIT
++  |  lay sp, -EXIT_FRAME(sp)
++  |  stmg r0, r15, EXIT_GPR(sp)
++  |  std f0, EXIT_FPR+0*8(sp)
++  |  std f1, EXIT_FPR+1*8(sp)
++  |  std f2, EXIT_FPR+2*8(sp)
++  |  std f3, EXIT_FPR+3*8(sp)
++  |  std f4, EXIT_FPR+4*8(sp)
++  |  std f5, EXIT_FPR+5*8(sp)
++  |  std f6, EXIT_FPR+6*8(sp)
++  |  std f7, EXIT_FPR+7*8(sp)
++  |  std f8, EXIT_FPR+8*8(sp)
++  |  std f9, EXIT_FPR+9*8(sp)
++  |  std f10, EXIT_FPR+10*8(sp)
++  |  std f11, EXIT_FPR+11*8(sp)
++  |  std f12, EXIT_FPR+12*8(sp)
++  |  std f13, EXIT_FPR+13*8(sp)
++  |  std f14, EXIT_FPR+14*8(sp)
++  |  std f15, EXIT_FPR+15*8(sp)
++  |  la RB, EXIT_FRAME(sp)
++  |  stg RB, EXIT_GPR+15*8(sp)		// Original sp.
++  |  sgr r1, r14			// Exit number = (r1 - r14)/4 - 1.
++  |  srlg r1, r1, 2
++  |  ahi r1, -1
++  |  sty r1, (DISPATCH_J(exitno))(DISPATCH)
++  |  sty r0, (DISPATCH_J(parent))(DISPATCH)
++  |  set_vmstate EXIT
++  |  lg L:RB, (DISPATCH_GL(cur_L))(DISPATCH)
++  |  lg BASE, (DISPATCH_GL(jit_base))(DISPATCH)
++  |  stg L:RB, (DISPATCH_J(L))(DISPATCH)
++  |  stg BASE, L:RB->base
++  |  lghi TMPR0, 0
++  |  stg TMPR0, (DISPATCH_GL(jit_base))(DISPATCH)
++  |  lgr CARG1, DISPATCH
++  |  agfi CARG1, GG_DISP2J
++  |  la CARG2, EXIT_FPR(sp)
++  |  ccall lj_trace_exit		// (jit_State *J, ExitState *ex)
++  |  // MULTRES or negated error code returned in CRET1.
++  |  lg RA, L:RB->cframe
++  |  lghi TMPR1, CFRAME_RAWMASK
++  |  ngr RA, TMPR1
++  |  stg L:RB, CFRAME_OFS_L(RA)		// Set SAVE_L (on-trace resume/yield).
++  |  lg BASE, L:RB->base
++  |  lg PC, CFRAME_OFS_PC(RA)		// Get SAVE_PC.
++  |  lgr sp, RA				// Reposition stack to C frame.
++  |  j >1
++  |.endif
++  |
+   |->vm_exit_interp:
+-  |  stg r0, 0
+-  |  stg r0, 0
++  |  // CRET1 = MULTRES or negated error code, BASE, PC and DISPATCH set.
++  |.if JIT
++  |1:
++  |  lg L:RB, SAVE_L
++  |  clfi CRET1, -LUA_ERRERR		// Check for error from exit.
++  |  jhe >9
++  |  st CRET1, SAVE_MULTRES
++  |  lg LFUNC:KBASE, -16(BASE)
++  |  cleartp LFUNC:KBASE
++  |  lg KBASE, LFUNC:KBASE->pc
++  |  lg KBASE, (PC2PROTO(k))(KBASE)
++  |  stg BASE, L:RB->base
++  |  lghi TMPR0, 0
++  |  stg TMPR0, (DISPATCH_GL(jit_base))(DISPATCH)
++  |  set_vmstate INTERP
++  |  // Modified copy of ins_next which handles function header dispatch, too.
++  |  llgc OP, 3(PC)
++  |  llgh RD, 0(PC)
++  |  llgc RA, 2(PC)
++  |  la PC, 4(PC)
++  |  ly TMPR0, SAVE_MULTRES
++  |  chi TMPR0, -17			// Static dispatch?
++  |  je >5
++  |  chi OP, BC_FUNCF			// Function header?
++  |  jl >3
++  |  chi OP, BC_FUNCC+2			// Fast function?
++  |  jhe >4
++  |2:
++  |  llgf RD, SAVE_MULTRES		// RD holds nres+1.
++  |3:
++  |  sllg TMPR1, OP, 3
++  |  lg TMPR1, 0(TMPR1, DISPATCH)
++  |  br TMPR1
++  |
++  |4:  // Check frame below fast function.
++  |  lg RC, -8(BASE)
++  |  tmll RC, FRAME_TYPE
++  |  jne <2				// Trace stitching continuation?
++  |  // Otherwise set KBASE for Lua function below fast function.
++  |  llgc RC, -2(RC)			// A of the call instruction (big-endian).
++  |  sllg RC, RC, 3
++  |  lcgr RC, RC
++  |  lg LFUNC:KBASE, -32(RC, BASE)
++  |  cleartp LFUNC:KBASE
++  |  lg KBASE, LFUNC:KBASE->pc
++  |  lg KBASE, (PC2PROTO(k))(KBASE)
++  |  j <2
++  |
++  |5:  // Dispatch to static entry of original ins replaced by BC_JLOOP.
++  |  lg RA, (DISPATCH_J(trace))(DISPATCH)
++  |  sllg RD, RD, 3
++  |  lg TRACE:RA, 0(RD, RA)
++  |  llgf RD, TRACE:RA->startins
++  |  llgcr OP, RD
++  |  srlg RA, RD, 8
++  |  llgcr RA, RA
++  |  srlg RD, RD, 16
++  |  sllg TMPR1, OP, 3
++  |  lg TMPR1, GG_DISP2STATIC(TMPR1, DISPATCH)
++  |  br TMPR1
++  |
++  |9:  // Rethrow error from the right C frame.
++  |  lcr CARG2, CRET1
++  |  lgr CARG1, L:RB
++  |  ccall lj_err_trace		// (lua_State *L, int errcode)
++  |.endif
+   |
+   |//-----------------------------------------------------------------------
+   |//-- Math helper functions ----------------------------------------------
+@@ -2400,9 +2611,54 @@ static void build_subroutines(BuildCtx *ctx)
+ #ifdef LUA_USE_ASSERT
+ #endif
+   |
++  |// TValue *lj_vm_next(GCtab *t, uint32_t idx)
++  |// Called from traces with the ELF-like conventions (also on z/OS).
++  |// Returns a pointer to value and key (0(sp), 8(sp) or a Node) in CRET1,
++  |// the next index in CARG2. Clobbers r0, r1, r4, r5.
+   |->vm_next:
+   |.if JIT
+-  |  NYI  // On big-endian.
++  |  llgf r4, TAB:CARG1->asize
++  |  lg r5, TAB:CARG1->array
++  |1:  // Traverse array part.
++  |  clr CARG2, r4; jhe >5		// Index points after array part?
++  |  sllg r1, CARG2, 3
++  |  lg r0, 0(r1, r5)
++  |  ahi CARG2, 1
++  |  cghi r0, LJ_TNIL; je <1		// Skip holes in array part.
++  |  stg r0, 0(sp)			// Value.
++  |  ahi CARG2, -1
++  |  llgfr r1, CARG2
++  |  setint r1
++  |  stg r1, 8(sp)			// Key: integer index.
++  |  ahi CARG2, 1
++  |  lgr CRET1, sp
++  |  br r14
++  |
++  |5:  // Traverse hash part.
++  |  lr r1, CARG2
++  |  sr r1, r4				// r1 = hash index.
++  |  llgf r4, TAB:CARG1->hmask
++  |  llgfr r0, r1
++  |  mghi r0, #NODE
++  |  lg r5, TAB:CARG1->node
++  |  agr r5, r0
++  |6:
++  |  clr r1, r4; jh >9			// End of iteration?
++  |  ahi CARG2, 1
++  |  lghi r0, LJ_TNIL
++  |  cg r0, NODE:r5->val; jne >8
++  |  ahi r1, 1				// Skip holes in hash part.
++  |  aghi r5, #NODE
++  |  j <6
++  |8:
++  |  lgr CRET1, r5			// Node: value, then key.
++  |  br r14
++  |
++  |9:  // End of iteration. Set the key to nil (not the value).
++  |  lghi r0, LJ_TNIL
++  |  stg r0, 8(sp)
++  |  lgr CRET1, sp
++  |  br r14
+   |.endif
+   |
+   |//-----------------------------------------------------------------------
+@@ -2415,7 +2671,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  // (global_State *g, CTState *cts), arguments are in cts->cb already.
+   |  saveregs
+   |  lgr DISPATCH, CARG1
+-  |  aghi DISPATCH, GG_G2DISP
++  |  agfi DISPATCH, GG_G2DISP
+   |  lgr CARG1, CARG2			// CTState *cts
+   |  lgr CARG2, sp			// void *cf
+   |  stg CARG1, SAVE_PC			// Any value outside of bytecode is ok.
+@@ -4302,8 +4558,17 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+     break;
+ 
+   case BC_JLOOP:
+-    |  stg r0, 0
+-    |  stg r0, 0
++    |.if JIT
++    |  ins_AD	// RA = base (ignored), RD = traceno
++    |  lg RA, (DISPATCH_J(trace))(DISPATCH)
++    |  sllg RD, RD, 3
++    |  lg TRACE:RD, 0(RD, RA)
++    |  lg RD, TRACE:RD->mcode
++    |  lg L:RB, SAVE_L
++    |  stg BASE, (DISPATCH_GL(jit_base))(DISPATCH)
++    |  stg L:RB, (DISPATCH_GL(tmpbuf.L))(DISPATCH)
++    |  br RD
++    |.endif
+     break;
+ 
+   case BC_JMP:
+@@ -4323,7 +4588,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+ 
+   case BC_FUNCF:
+     |.if JIT
+-    |  stg r0, 0
++    |  hotcall RB
+     |.endif
+   case BC_FUNCV:  /* NYI: compiled vararg functions. */
+     | // Fall through. Assumes BC_IFUNCF/BC_IFUNCV follow and ins_AD is a no-op.

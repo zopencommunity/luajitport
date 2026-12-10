@@ -1,4 +1,4 @@
--- Smoke test for the z/OS LuaJIT port (interpreter). Prints one line per
+-- Smoke test for the z/OS LuaJIT port. Prints one line per
 -- check: "OK   <name>" or "FAIL <name>", then "done".
 local function check(name, ok) print((ok and "OK   " or "FAIL ")..name) end
 check("arith", 7*6 == 42 and 2^10 == 1024 and 7 % 3 == 1 and 7.5 % 2 == 1.5)
@@ -69,9 +69,12 @@ debug.sethook(function(e) ev[e] = (ev[e] or 0) + 1 end, "crl", 0)
 for i = 1, 10 do f(i) end
 debug.sethook()
 check("hook call/return/line", ev.call >= 10 and ev["return"] >= 10 and ev.line >= 10)
+-- Count hooks are not called from compiled code (as on all platforms).
 local cnt = 0
+local function counted() local s = 0 for i = 1, 100000 do s = s + i end return s end
+if jit then jit.off(counted, true) end
 debug.sethook(function() cnt = cnt + 1 end, "", 100)
-local s = 0 for i = 1, 100000 do s = s + i end
+counted()
 debug.sethook()
 check("hook count", cnt > 100)
 -- error raised inside a hook
@@ -120,4 +123,23 @@ ffi.C.qsort(arr, 6, 4, function(x, y)
   return p < q and -1 or (p > q and 1 or 0)
 end)
 check("ffi callback", arr[0] == 1 and arr[2] == 3 and arr[5] == 9)
+-- JIT compiler: hot loops are compiled to traces; results must match.
+check("jit on", jit.status() == true)
+local function hot(f, ...) local r for _ = 1, 3 do r = f(...) end return r end
+check("jit int loop", hot(function() local s = 0 for i = 1, 100000 do s = s + i % 7 end return s end) == 300000)
+check("jit float loop", hot(function() local s = 0 for i = 1, 10000 do s = s + i * 0.5 end return s end) == 25002500)
+check("jit table loop", hot(function()
+  local t = {} for i = 1, 1000 do t[i] = i * 2 end
+  local s = 0 for i = 1, #t do s = s + t[i] end return s end) == 1001000)
+check("jit pairs", hot(function()
+  local h = { a = 1, b = 2, c = 3, 10, 20 } local s = 0
+  for _ = 1, 200 do for k, v in pairs(h) do s = s + v end end return s end) == 7200)
+check("jit strings", hot(function()
+  local n = 0 for i = 1, 500 do n = n + #(tostring(i) .. "x"):upper() end return n end) == 1892)
+check("jit math calls", hot(function()
+  local s = 0 for i = 1, 1000 do s = s + math.ldexp(i, 2) + math.floor(math.sqrt(i)) end return s end) == 2022615)
+check("jit ffi", hot(function()
+  local a = ffi.new("int[100]") for i = 0, 99 do a[i] = i end
+  local s = 0 for i = 0, 99 do s = s + a[i] end return s end) == 4950)
+check("jit traces", require("jit.util").traceinfo(1) ~= nil)
 print("done")
