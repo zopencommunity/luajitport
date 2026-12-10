@@ -1,5 +1,5 @@
 diff --git a/Makefile b/Makefile
-index 2e97ed6a..9fd20590 100644
+index 2e97ed6a..49ea2d7c 100644
 --- a/Makefile
 +++ b/Makefile
 @@ -100,7 +100,7 @@ FILES_JITLIB= bc.lua bcsave.lua dump.lua p.lua v.lua zone.lua \
@@ -11,6 +11,46 @@ index 2e97ed6a..9fd20590 100644
  	      vmdef.lua
  
  ifeq (,$(findstring Windows,$(OS)))
+@@ -110,6 +110,18 @@ else
+ endif
+ TARGET_SYS?= $(HOST_SYS)
+ 
++SO_SYMLINK= $(SYMLINK)
++FILE_SIDEDECK=
++ifeq (OS/390,$(TARGET_SYS))
++  # z/OS: the DLL is loaded by the name it was linked with (recorded in its
++  # side deck libluajit-5.1.x, which programs link with). No versioned names.
++  FILE_SO= libluajit-$(ABIVER).so
++  FILE_SIDEDECK= libluajit-$(ABIVER).x
++  INSTALL_SONAME= $(FILE_SO)
++  SO_SYMLINK= :
++  LDCONFIG= :
++endif
++
+ ifneq (,$(filter $(TARGET_SYS),Darwin iOS))
+   INSTALL_SONAME= $(INSTALL_DYLIBNAME)
+   INSTALL_SOSHORT1= $(INSTALL_DYLIBSHORT1)
+@@ -136,8 +148,10 @@ install: $(INSTALL_DEP)
+ 	cd src && test -f $(FILE_SO) && \
+ 	  $(INSTALL_X) $(FILE_SO) $(INSTALL_DYN) && \
+ 	  ( $(LDCONFIG) $(INSTALL_LIB) || : ) && \
+-	  $(SYMLINK) $(INSTALL_SONAME) $(INSTALL_SHORT1) && \
+-	  $(SYMLINK) $(INSTALL_SONAME) $(INSTALL_SHORT2) || :
++	  $(SO_SYMLINK) $(INSTALL_SONAME) $(INSTALL_SHORT1) && \
++	  $(SO_SYMLINK) $(INSTALL_SONAME) $(INSTALL_SHORT2) || :
++	cd src && test -n "$(FILE_SIDEDECK)" && test -f "$(FILE_SIDEDECK)" && \
++	  $(INSTALL_F) $(FILE_SIDEDECK) $(INSTALL_LIB)/$(FILE_SIDEDECK) || :
+ 	cd etc && $(INSTALL_F) $(FILE_MAN) $(INSTALL_MAN)
+ 	cd etc && $(SED_PC) $(FILE_PC) > $(FILE_PC).tmp && \
+ 	  $(INSTALL_F) $(FILE_PC).tmp $(INSTALL_PC) && \
+@@ -150,6 +164,7 @@ install: $(INSTALL_DEP)
+ uninstall:
+ 	@echo "==== Uninstalling LuaJIT $(VERSION) from $(PREFIX) ===="
+ 	$(UNINSTALL) $(INSTALL_TSYM) $(INSTALL_T) $(INSTALL_STATIC) $(INSTALL_DYN) $(INSTALL_SHORT1) $(INSTALL_SHORT2) $(INSTALL_MAN)/$(FILE_MAN) $(INSTALL_PC)
++	test -z "$(FILE_SIDEDECK)" || $(UNINSTALL) $(INSTALL_LIB)/$(FILE_SIDEDECK)
+ 	for file in $(FILES_JITLIB); do \
+ 	  $(UNINSTALL) $(INSTALL_JITLIB)/$$file; \
+ 	  done
 diff --git a/dynasm/dasm_s390x.h b/dynasm/dasm_s390x.h
 index a35a02ac..6480d56a 100644
 --- a/dynasm/dasm_s390x.h
@@ -40,10 +80,10 @@ index a35a02ac..6480d56a 100644
          case DASM_IMM8:
            cp[-1] |= n & 0xff;
 diff --git a/src/Makefile b/src/Makefile
-index d1beedd8..c31dcc80 100644
+index d1beedd8..99133f98 100644
 --- a/src/Makefile
 +++ b/src/Makefile
-@@ -493,6 +493,10 @@ endif
+@@ -493,6 +493,14 @@ endif
  
  ifneq (,$(findstring LJ_TARGET_ZOS 1,$(TARGET_TESTARCH)))
    DASM_AFLAGS+= -D ZOS
@@ -51,9 +91,44 @@ index d1beedd8..c31dcc80 100644
 +  # int-sized enums (e.g. IRType values combined in rec_next_types()).
 +  TARGET_XCFLAGS+= -fno-short-enums
 +  HOST_XCFLAGS+= -fno-short-enums
++  # The DLL is linked from the same objects (no PIC on z/OS). Programs link
++  # with its side deck (.x), which names the DLL as it was linked.
++  TARGET_ZOS= 1
++  TARGET_XSHLDFLAGS= -shared
  endif
  
  DASM_FLAGS= $(DASM_XFLAGS) $(DASM_AFLAGS)
+@@ -556,6 +564,9 @@ LIB_VMDEFP= $(LIB_VMDEF)
+ LUAJIT_O= luajit.o
+ LUAJIT_A= libluajit.a
+ LUAJIT_SO= libluajit.so
++ifneq (,$(TARGET_ZOS))
++  LUAJIT_SO= libluajit-$(ABIVER).so
++endif
+ LUAJIT_T= luajit
+ 
+ ALL_T= $(LUAJIT_T) $(LUAJIT_A) $(LUAJIT_SO) $(HOST_T)
+@@ -564,6 +575,9 @@ ALL_HDRGEN= lj_bcdef.h lj_ffdef.h lj_libdef.h lj_recdef.h lj_folddef.h \
+ ALL_GEN= $(LJVM_S) $(ALL_HDRGEN) luajit_relver.txt $(LIB_VMDEFP)
+ WIN_RM= *.obj *.lib *.exp *.dll *.exe *.manifest *.pdb *.ilk
+ ALL_RM= $(ALL_T) $(ALL_GEN) *.o host/*.o $(WIN_RM)
++ifneq (,$(TARGET_ZOS))
++  ALL_RM+= libluajit-$(ABIVER).x
++endif
+ 
+ ##############################################################################
+ # Build mode handling.
+@@ -637,6 +651,10 @@ ifeq (iOS,$(TARGET_SYS))
+   TARGET_DYNCC= @:
+   LJVMCORE_DYNO= $(LJVMCORE_O)
+ endif
++ifneq (,$(TARGET_ZOS))
++  TARGET_DYNCC= @:
++  LJVMCORE_DYNO= $(LJVMCORE_O)
++endif
+ endif
+ endif
+ 
 diff --git a/src/jit/dis_s390x.lua b/src/jit/dis_s390x.lua
 index 3c63033b..3addb5c3 100644
 --- a/src/jit/dis_s390x.lua
@@ -3214,6 +3289,19 @@ index 59f87240..9f6ae37a 100644
  /* -- Wrapper functions --------------------------------------------------- */
  
  #if LJ_TARGET_X86 && __ELF__ && __PIC__
+diff --git a/src/luaconf.h b/src/luaconf.h
+index e659e100..09645f9a 100644
+--- a/src/luaconf.h
++++ b/src/luaconf.h
+@@ -132,7 +132,7 @@
+ #else
+ #define LUA_API		__declspec(dllimport)
+ #endif
+-#elif (defined(__ELF__) || defined(__MACH__) || defined(__psp2__)) && !((defined(__sun__) && defined(__svr4__)) || defined(__CELLOS_LV2__))
++#elif (defined(__ELF__) || defined(__MACH__) || defined(__psp2__) || defined(__MVS__)) && !((defined(__sun__) && defined(__svr4__)) || defined(__CELLOS_LV2__))
+ #define LUA_API		extern __attribute__((visibility("default")))
+ #else
+ #define LUA_API		extern
 diff --git a/src/vm_s390x.dasc b/src/vm_s390x.dasc
 index 4ae164c6..7ea07f86 100644
 --- a/src/vm_s390x.dasc

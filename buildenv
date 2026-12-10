@@ -29,10 +29,11 @@ export ZOPEN_COMP="CLANG"
 
 export ZOPEN_CONFIGURE="skip"
 
-# Interpreter, JIT compiler and FFI. LuaJIT's Makefile does not use
+# Interpreter, JIT compiler and FFI. BUILDMODE=mixed: static luajit, static
+# library and the DLL libluajit-5.1.so. LuaJIT's Makefile does not use
 # CPPFLAGS or LDLIBS, so pass all flags explicitly.
 # GIT_RELVER=: keeps src/luajit_relver.txt (see zopen_pre_build).
-LUAJIT_MAKE_VARS="BUILDMODE=static GIT_RELVER=: CC=\"\$CC\" CFLAGS=\"\$CPPFLAGS \$CFLAGS\" LDFLAGS=\"\$LDFLAGS\" LIBS=\"\$LIBS\" XCFLAGS=\"-DLUAJIT_USE_SYSMALLOC\""
+LUAJIT_MAKE_VARS="BUILDMODE=mixed GIT_RELVER=: CC=\"\$CC\" CFLAGS=\"\$CPPFLAGS \$CFLAGS\" LDFLAGS=\"\$LDFLAGS\" LIBS=\"\$LIBS\" XCFLAGS=\"-DLUAJIT_USE_SYSMALLOC\""
 export ZOPEN_MAKE_MINIMAL=1
 export ZOPEN_MAKE_OPTS="-j\${ZOPEN_NUM_JOBS} ${LUAJIT_MAKE_VARS}"
 export ZOPEN_INSTALL_MINIMAL=1
@@ -77,9 +78,11 @@ zopen_append_to_env()
   # The jit.* modules (used by luajit -b, -j*) are installed in
   # share/luajit-2.1. LuaJIT only looks under its build prefix by default.
   # ";;" keeps the default search path.
-  # Ports that build against LuaJIT get the static libluajit-5.1.a.
+  # Ports that build against LuaJIT get the static libluajit-5.1.a; to use
+  # the DLL, link with lib/libluajit-5.1.x. LIBPATH finds the DLL at run time.
 cat <<ZZ
 export LUA_PATH="\$PWD/share/luajit-2.1/?.lua;\${LUA_PATH:-;}"
+export LIBPATH="\$PWD/lib:\${LIBPATH}"
 if [ ! -z "\$ZOPEN_IN_ZOPEN_BUILD" ]; then
   export ZOPEN_EXTRA_CFLAGS="\${ZOPEN_EXTRA_CFLAGS} -I\$PWD/include/luajit-2.1"
   export ZOPEN_EXTRA_CXXFLAGS="\${ZOPEN_EXTRA_CXXFLAGS} -I\$PWD/include/luajit-2.1"
