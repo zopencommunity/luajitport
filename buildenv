@@ -29,8 +29,8 @@ export ZOPEN_COMP="CLANG"
 
 export ZOPEN_CONFIGURE="skip"
 
-# Interpreter, JIT compiler and FFI. BUILDMODE=mixed: static luajit, static
-# library and the DLL libluajit-5.1.so. LuaJIT's Makefile does not use
+# Interpreter, JIT compiler and FFI. BUILDMODE=mixed: static library and the
+# DLL libluajit-5.1.so, luajit uses the DLL. LuaJIT's Makefile does not use
 # CPPFLAGS or LDLIBS, so pass all flags explicitly.
 # GIT_RELVER=: keeps src/luajit_relver.txt (see zopen_pre_build).
 LUAJIT_MAKE_VARS="BUILDMODE=mixed GIT_RELVER=: CC=\"\$CC\" CFLAGS=\"\$CPPFLAGS \$CFLAGS\" LDFLAGS=\"\$LDFLAGS\" LIBS=\"\$LIBS\" XCFLAGS=\"-DLUAJIT_USE_SYSMALLOC\""
@@ -133,9 +133,11 @@ zopen_pre_build()
   cp .relver src/luajit_relver.txt
 }
 
-#zopen_pre_check(){
-  ## This function runs before the 'check' step of the build is run.
-#}
+zopen_pre_check()
+{
+  # luajit is linked with the DLL libluajit-5.1.so in src.
+  export LIBPATH="$PWD/src:$LIBPATH"
+}
 
 #zopen_pre_configure(){
   ## This function runs before the 'configure' step of the build is run.

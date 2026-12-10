@@ -13,7 +13,9 @@ the **FFI**.
   bytecode with `luajit -b`).
 - `libluajit-5.1.a`, the DLL `libluajit-5.1.so` with its side deck `libluajit-5.1.x`, the
   headers in `include/luajit-2.1` and `luajit.pc`, to embed LuaJIT in C/C++ programs.
-  Link with `libluajit-5.1.x` to use the DLL; `.env` adds `lib` to `LIBPATH`.
+  Link with `libluajit-5.1.x` to use the DLL; `.env` adds `lib` to `LIBPATH`. `luajit`
+  itself uses the DLL, so Lua C modules (DLLs linked with `libluajit-5.1.x`) share its
+  copy of LuaJIT.
 - The `jit.*` modules in `share/luajit-2.1` (`.env` adds them to `LUA_PATH`).
 - The FFI library (`require("ffi")`): C data types, calls to C functions with the XPLINK64
   calling convention (also varargs, structs by value and complex numbers) and Lua
