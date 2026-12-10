@@ -78,8 +78,10 @@ zopen_append_to_env()
   # The jit.* modules (used by luajit -b, -j*) are installed in
   # share/luajit-2.1. LuaJIT only looks under its build prefix by default.
   # ";;" keeps the default search path.
-  # Ports that build against LuaJIT get the static libluajit-5.1.a; to use
-  # the DLL, link with lib/libluajit-5.1.x. LIBPATH finds the DLL at run time.
+  # Ports that build against LuaJIT link with the DLL (its side deck
+  # lib/libluajit-5.1.x), not with the static libluajit-5.1.a: a program
+  # and the C modules it loads must share one LuaJIT. LIBPATH finds the DLL
+  # at run time.
 cat <<ZZ
 export LUA_PATH="\$PWD/share/luajit-2.1/?.lua;\${LUA_PATH:-;}"
 export LIBPATH="\$PWD/lib:\${LIBPATH}"
@@ -87,7 +89,7 @@ if [ ! -z "\$ZOPEN_IN_ZOPEN_BUILD" ]; then
   export ZOPEN_EXTRA_CFLAGS="\${ZOPEN_EXTRA_CFLAGS} -I\$PWD/include/luajit-2.1"
   export ZOPEN_EXTRA_CXXFLAGS="\${ZOPEN_EXTRA_CXXFLAGS} -I\$PWD/include/luajit-2.1"
   export ZOPEN_EXTRA_LDFLAGS="\${ZOPEN_EXTRA_LDFLAGS} -L\$PWD/lib"
-  export ZOPEN_EXTRA_LIBS="\${ZOPEN_EXTRA_LIBS} -lluajit-5.1"
+  export ZOPEN_EXTRA_LIBS="\${ZOPEN_EXTRA_LIBS} \$PWD/lib/libluajit-5.1.x"
 fi
 ZZ
 }

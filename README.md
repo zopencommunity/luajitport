@@ -15,7 +15,7 @@ the **FFI**.
   headers in `include/luajit-2.1` and `luajit.pc`, to embed LuaJIT in C/C++ programs.
   Link with `libluajit-5.1.x` to use the DLL; `.env` adds `lib` to `LIBPATH`. `luajit`
   itself uses the DLL, so Lua C modules (DLLs linked with `libluajit-5.1.x`) share its
-  copy of LuaJIT.
+  copy of LuaJIT. Ports built with zopen against `luajit` link with the DLL.
 - The `jit.*` modules in `share/luajit-2.1` (`.env` adds them to `LUA_PATH`).
 - The FFI library (`require("ffi")`): C data types, calls to C functions with the XPLINK64
   calling convention (also varargs, structs by value and complex numbers) and Lua
@@ -30,8 +30,9 @@ tagged ISO8859-1.
 - The JIT compiler (s390x backend, new in this port) compiles the common Lua and FFI
   operations. Traces that need something it does not support yet are aborted and the
   code runs in the interpreter, as on other platforms (`luajit -jv` shows why).
-- The sampling profiler (`jit.p`, `jit.profile`) uses a timer thread on z/OS, because
-  the timer signal is not delivered while LuaJIT's machine code runs.
+- Signals that arrive while Lua code runs (interpreted or compiled) are delivered at the
+  next system call; while C code called from Lua runs, they are delivered right away.
+  The sampling profiler (`jit.p`, `jit.profile`) therefore uses a timer thread on z/OS.
 - `ffi.C` finds functions that the program or its DLLs export (`dlsym()`) and the common
   C library and POSIX functions from a built-in table, because the C runtime does not
   export them. Other C runtime functions are not found by name. `ffi.load()` loads DLLs;

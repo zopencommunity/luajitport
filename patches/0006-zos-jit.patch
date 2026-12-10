@@ -2506,6 +2506,31 @@ index c63ad3e4..80438786 100644
  #endif
  
  /* Initialize instruction dispatch table and hot counters. */
+diff --git a/src/lj_dispatch.h b/src/lj_dispatch.h
+index 8e9ce2d0..33c1005f 100644
+--- a/src/lj_dispatch.h
++++ b/src/lj_dispatch.h
+@@ -37,6 +37,11 @@ extern double __divdf3(double a, double b);
+ #else
+ #define JITGOTDEF(_)
+ #endif
++#if LJ_ABI_XPLINK
++#define XPGOTDEF(_)	_(lj_vm_xpanchor)
++#else
++#define XPGOTDEF(_)
++#endif
+ #if LJ_HASFFI
+ #define FFIGOTDEF(_) \
+   _(lj_meta_equal_cd) _(lj_ccallback_enter) _(lj_ccallback_leave)
+@@ -59,7 +64,7 @@ extern double __divdf3(double a, double b);
+   _(lj_tab_new) _(lj_tab_newkey) _(lj_tab_next) _(lj_tab_reasize) \
+   _(lj_tab_setinth) _(lj_buf_putstr_reverse) _(lj_buf_putstr_lower) \
+   _(lj_buf_putstr_upper) _(lj_buf_tostr) \
+-  JITGOTDEF(_) FFIGOTDEF(_) SFGOTDEF(_)
++  JITGOTDEF(_) FFIGOTDEF(_) SFGOTDEF(_) XPGOTDEF(_)
+ 
+ enum {
+ #define GOTENUM(name) LJ_GOT_##name,
 diff --git a/src/lj_emit_s390x.h b/src/lj_emit_s390x.h
 new file mode 100644
 index 00000000..42b6bce0
@@ -3280,10 +3305,10 @@ index dfd395d9..3e73277f 100644
 +
  #endif
 diff --git a/src/lj_vm.h b/src/lj_vm.h
-index 3f2eb58d..8c5eb7b6 100644
+index 3f2eb58d..0ff77950 100644
 --- a/src/lj_vm.h
 +++ b/src/lj_vm.h
-@@ -59,9 +59,24 @@ LJ_ASMF void lj_vm_callhook(void);
+@@ -59,9 +59,25 @@ LJ_ASMF void lj_vm_callhook(void);
  LJ_ASMF void lj_vm_profhook(void);
  LJ_ASMF void lj_vm_IITERN(void);
  
@@ -3291,6 +3316,7 @@ index 3f2eb58d..8c5eb7b6 100644
 +LJ_FUNC double lj_vm_cldexp(double x, int e);
 +LJ_FUNC int64_t lj_vm_xpcall_ci(void *fd, uint64_t *a, uint64_t n);
 +LJ_FUNC double lj_vm_xpcall_cd(void *fd, uint64_t *a, uint64_t n);
++LJ_FUNC void lj_vm_xpanchor(void);
 +#endif
 +
  /* Trace exit handling. */
@@ -3309,10 +3335,10 @@ index 3f2eb58d..8c5eb7b6 100644
  /* Internal math helper functions. */
  #if LJ_TARGET_PPC || LJ_TARGET_ARM64 || (LJ_TARGET_MIPS && LJ_ABI_SOFTFP) || \
 diff --git a/src/lj_vmmath.c b/src/lj_vmmath.c
-index 59f87240..e405e24f 100644
+index 59f87240..e5c1bf5d 100644
 --- a/src/lj_vmmath.c
 +++ b/src/lj_vmmath.c
-@@ -18,6 +18,80 @@ int64_t (*lj_vm_num2i64_ptr)(double x) = lj_vm_num2i64;
+@@ -18,6 +18,95 @@ int64_t (*lj_vm_num2i64_ptr)(double x) = lj_vm_num2i64;
  uint64_t (*lj_vm_num2u64_ptr)(double x) = lj_vm_num2u64;
  #endif
  
@@ -3372,6 +3398,21 @@ index 59f87240..e405e24f 100644
 +      "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "memory", "cc");
 +}
 +
++/* Never called. When the VM calls C (vm_xpcall), it puts the XPLINK frame
++** of the call exactly one DSA of this function below the frame of the C
++** function that entered the VM, and puts the entry point of this function
++** into that frame's r6 slot. LE then walks from the callee over the VM to
++** the C caller, e.g. when it delivers a signal (otherwise it drops the
++** signal). The DSA must be larger than the VM's stack use between the two
++** (see vm_xpcall in vm_s390x.dasc).
++*/
++static void (*volatile vm_xpanchor_use)(volatile char *p);
++void lj_vm_xpanchor(void)
++{
++  volatile char pad[2500];
++  vm_xpanchor_use(pad);
++}
++
 +int64_t lj_vm_xpcall_ci(void *fd, uint64_t *a, uint64_t n)
 +{
 +  uint64_t r[2];
@@ -3407,7 +3448,7 @@ index e659e100..09645f9a 100644
  #else
  #define LUA_API		extern
 diff --git a/src/vm_s390x.dasc b/src/vm_s390x.dasc
-index 4ae164c6..95a69ae2 100644
+index 4ae164c6..5f314cb7 100644
 --- a/src/vm_s390x.dasc
 +++ b/src/vm_s390x.dasc
 @@ -214,10 +214,10 @@
@@ -3771,7 +3812,147 @@ index 4ae164c6..95a69ae2 100644
    |
    |//-----------------------------------------------------------------------
    |//-- Math helper functions ----------------------------------------------
-@@ -2400,9 +2623,54 @@ static void build_subroutines(BuildCtx *ctx)
+@@ -2228,17 +2451,84 @@ static void build_subroutines(BuildCtx *ctx)
+   |// environment, r6 = entry point, r7 = return address (return to r7+2).
+   |// Preserved: r4, r8-r15, f8-f15.
+   |
+-  |// Call a C function. r1 = function descriptor (env, entry),
++  |// Set r7 to the XPLINK frame (biased r4) for a call to C.
++  |//
++  |// LE walks the stack frames when it delivers a signal. If the walk runs
++  |// into the VM's own stack, the signal is lost (raise() hangs), so
++  |// libuv never sees SIGCHLD in Neovim, for example. LE finds the caller
++  |// of a frame from the frame's r6 slot (entry point -> DSA size in its
++  |// entry marker), but only if the instruction before the return address
++  |// in the r7 slot is a BASR.
++  |//
++  |// So the frame goes exactly one DSA of lj_vm_xpanchor (a C function)
++  |// below the frame of the C function that called xp_entry, with that
++  |// entry point in its r6 slot and the return point of the BASR in
++  |// vm_xpcall (label 3, each user of xp_frame needs one) in its r7 slot.
++  |// LE then steps from the callee over the VM to the C caller. If the VM
++  |// uses more stack than that DSA, the frame goes below sp as before.
++  |//
++  |// xp_entry marks the cframe of the VM entry it calls: the word XP_MARK in
++  |// its DSA holds the address of that cframe. coroutine.resume from Lua
++  |// enters vm_resume without xp_entry: its cframe has no mark and is
++  |// CFRAME_SPACE below the cframe of the resumer.
++  |//
++  |// Clobbers r0, r5, r6.
++  |.define XP_DSA, 192			// DSA size of xp_entry.
++  |.define XP_MARK, 112			// Unused word in the xp_entry DSA.
++  |.define XP_CF2DSA, (2048-160-CFRAME_SPACE)
++  |.define XP_CF2C, (XP_CF2DSA-XP_DSA)
++  |.define XP_CFMARK, (2048+XP_MARK-XP_CF2DSA)
++  |.macro xp_frame
++  |  lg r5, (DISPATCH_GL(cur_L))(DISPATCH)
++  |  lg r5, L:r5->cframe
++  |  nill r5, 0xfffc			// CFRAME_RAWMASK.
++  |  lghi r7, 100
++  |4:
++  |  clg r5, XP_CFMARK(r5)			// Marked by xp_entry?
++  |  je >5
++  |  aghi r5, CFRAME_SPACE			// No: cframe of the resumer.
++  |  brctg r7, <4
++  |  j >1
++  |5:
++  |  lay r5, -XP_CF2C(r5)			// r4 of the C caller of xp_entry.
++  |  lg r6, (DISPATCH_GOT(lj_vm_xpanchor))(DISPATCH)
++  |  lg r6, 8(r6)				// Entry point.
++  |  llgf r7, -4(r6)			// DSA size from the entry marker.
++  |  nill r7, 0xffe0
++  |  sgr r5, r7
++  |  lay r0, 2352(r5)			// Frame end incl. arg area, temps.
++  |  clgr r0, sp
++  |  jh >1
++  |  stg r6, 2064(r5)			// r6 slot: entry point of the anchor.
++  |  larl r6, >3
++  |  stg r6, 2072(r5)			// r7 slot: return point after BASR.
++  |  agr r7, r5
++  |  stg r7, 2048(r5)			// Back chain: r4 of the C caller.
++  |  lghi r6, 0
++  |  stg r6, 2056(r5)			// Environment.
++  |  stg r6, 2096(r5)			// Reserved, debug area,
++  |  stg r6, 2104(r5)			// arg area prefix.
++  |  lgr r7, r5
++  |  j >2
++  |1:
++  |  lay r7, -2304(sp)			// XPLINK sp (biased), with 256 bytes
++  |  nill r7, 0xffe0			// for the arg area, 32-byte aligned.
++  |2:
++  |.endmacro
++|
++|// Call a C function. r1 = function descriptor (env, entry),
+   |// args in CARG1-CARG5, r14 = return address. Result in CRET1/f0.
+   |// The XPLINK frame goes below sp; nothing below sp is in use here.
+   |->vm_xpcall:
+   |  stg r14, -8(sp)
+   |  stg r7, -16(sp)
+-  |  stg r6, -24(sp)
+-  |  lay r7, -2304(sp)			// XPLINK sp (biased), with 256 bytes
+-  |  nill r7, 0xffe0			// for the arg area, 32-byte aligned.
+-  |  stg CARG4, 2200(r7)			// 4th arg slot.
+-  |  stg CARG5, 2208(r7)			// 5th arg slot.
++  |  stg r6, -24(sp)			// Also CARG5.
++  |  stg CARG4, -32(sp)
++  |  xp_frame
++  |  lg r5, -32(sp)
++  |  stg r5, 2200(r7)			// 4th arg slot.
++  |  lg r5, -24(sp)
++  |  stg r5, 2208(r7)			// 5th arg slot.
+   |  lg r5, 0(r1)			// Environment.
+   |  lg r6, 8(r1)			// Entry point.
+   |  lgr r1, CARG1
+@@ -2246,6 +2536,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  lgr r3, CARG3
+   |  lgr r4, r7
+   |  basr r7, r6
++  |3:
+   |  bcr r0, r0			// NOP (0x0700), XPLINK returns to r7+2.
+   |  lgr CRET1, r3
+   |  lg r6, -24(sp)
+@@ -2259,12 +2550,12 @@ static void build_subroutines(BuildCtx *ctx)
+   |  stg r14, -8(sp)
+   |  stg r7, -16(sp)
+   |  stg r6, -24(sp)
+-  |  lay r7, -2304(sp)
+-  |  nill r7, 0xffe0
++  |  xp_frame
+   |  lg r5, 0(r1)
+   |  lg r6, 8(r1)
+   |  lgr r4, r7
+   |  basr r7, r6
++  |3:
+   |  bcr r0, r0
+   |  lgr CRET1, r3
+   |  lg r6, -24(sp)
+@@ -2277,7 +2568,6 @@ static void build_subroutines(BuildCtx *ctx)
+   |// caller frame (160 bytes, used by saveregs) directly below the DSA and
+   |// call the interpreter entry. Errors unwind to the cframe set up by the
+   |// interpreter entry, which then returns here with sp intact.
+-  |.define XP_DSA, 192
+   |.macro xp_entry, target
+   |  stmg r4, r15, (2048-XP_DSA)(r4)	// r4-r15 at DSA+2048+0.
+   |  lay r4, -XP_DSA(r4)
+@@ -2291,6 +2581,8 @@ static void build_subroutines(BuildCtx *ctx)
+   |  std f15, 2232(r4)
+   |  lg CARG4, (2048+XP_DSA+152)(r4)	// 4th arg from the caller's arg area.
+   |  lay sp, (2048-160)(r4)
++  |  lay r0, -CFRAME_SPACE(sp)		// Mark the cframe, see xp_frame.
++  |  stg r0, (2048+XP_MARK)(r4)
+   |  lgr r0, r3
+   |  lgr CARG2, r2
+   |  lgr CARG1, r1
+@@ -2360,6 +2652,8 @@ static void build_subroutines(BuildCtx *ctx)
+   |  la r0, (2048+XP_DSA+128+24)(r4)	// Slot 3 in the caller's arg area.
+   |  stg r0, XPCTS->cb.stack
+   |  lay sp, (2048-160)(r4)
++  |  lay r0, -CFRAME_SPACE(sp)		// Mark the cframe, see xp_frame.
++  |  stg r0, (2048+XP_MARK)(r4)
+   |  lgr CARG1, r6
+   |  lgr CARG2, XPCTS
+   |  brasl r14, ->vm_ffi_callback
+@@ -2400,9 +2694,54 @@ static void build_subroutines(BuildCtx *ctx)
  #ifdef LUA_USE_ASSERT
  #endif
    |
@@ -3827,7 +4008,7 @@ index 4ae164c6..95a69ae2 100644
    |.endif
    |
    |//-----------------------------------------------------------------------
-@@ -2415,7 +2683,7 @@ static void build_subroutines(BuildCtx *ctx)
+@@ -2415,7 +2754,7 @@ static void build_subroutines(BuildCtx *ctx)
    |  // (global_State *g, CTState *cts), arguments are in cts->cb already.
    |  saveregs
    |  lgr DISPATCH, CARG1
@@ -3836,7 +4017,7 @@ index 4ae164c6..95a69ae2 100644
    |  lgr CARG1, CARG2			// CTState *cts
    |  lgr CARG2, sp			// void *cf
    |  stg CARG1, SAVE_PC			// Any value outside of bytecode is ok.
-@@ -4302,8 +4570,20 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+@@ -4302,8 +4641,20 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
      break;
  
    case BC_JLOOP:
@@ -3859,7 +4040,7 @@ index 4ae164c6..95a69ae2 100644
      break;
  
    case BC_JMP:
-@@ -4323,7 +4603,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+@@ -4323,7 +4674,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
  
    case BC_FUNCF:
      |.if JIT
