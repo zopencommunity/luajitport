@@ -494,6 +494,46 @@ index 3c63033b..3addb5c3 100644
 +  disass = disass,
 +  regname = regname
 +}
+diff --git a/src/lib_jit.c b/src/lib_jit.c
+index 70d43a7c..2b0881b8 100644
+--- a/src/lib_jit.c
++++ b/src/lib_jit.c
+@@ -725,7 +725,23 @@ static uint32_t jit_cpudetect(void)
+ #endif
+ 
+ #elif LJ_TARGET_S390X
+-  /* No optional CPU features to detect (for now). */
++
++  /* The backend needs the distinct-operands and load/store-on-condition
++  ** facilities (z196, facility bit 45). Every z/OS release that this port
++  ** supports needs a newer machine. On Linux ask STFLE.
++  */
++#if LJ_TARGET_ZOS
++  flags |= JIT_F_Z196;
++#elif defined(__GNUC__)
++  {
++    unsigned long fac = 0;
++    register unsigned long r0 __asm__("0") = 0;  /* One doubleword. */
++    __asm__ __volatile__(".insn s,0xb2b00000,%0"  /* STFLE */
++			 : "=Q"(fac), "+d"(r0) : : "cc");
++    if ((fac >> (63-45)) & 1) flags |= JIT_F_Z196;
++  }
++#endif
++
+ #else
+ #error "Missing CPU detection for this architecture"
+ #endif
+@@ -737,6 +753,10 @@ static void jit_init(lua_State *L)
+ {
+   jit_State *J = L2J(L);
+   J->flags = jit_cpudetect() | JIT_F_ON | JIT_F_OPT_DEFAULT;
++#if LJ_TARGET_S390X
++  if (!(J->flags & JIT_F_Z196))
++    J->flags &= ~(uint32_t)JIT_F_ON;  /* No JIT before z196: interpreter. */
++#endif
+   memcpy(J->param, jit_param_default, sizeof(J->param));
+ #if LJ_TARGET_UNALIGNED
+   G(L)->tmptv.u64 = U64x(0000504d,4d500000);
 diff --git a/src/lj_arch.h b/src/lj_arch.h
 index 4d793f13..c23317db 100644
 --- a/src/lj_arch.h
@@ -568,10 +608,10 @@ index fd4e7116..014f9542 100644
  {
 diff --git a/src/lj_asm_s390x.h b/src/lj_asm_s390x.h
 new file mode 100644
-index 00000000..b34f6abe
+index 00000000..88687b2a
 --- /dev/null
 +++ b/src/lj_asm_s390x.h
-@@ -0,0 +1,1888 @@
+@@ -0,0 +1,1889 @@
 +/*
 +** s390x IR assembler (SSA IR -> machine code).
 +** Copyright (C) 2005-2026 Mike Pall. See Copyright Notice in luajit.h
@@ -1237,6 +1277,7 @@ index 00000000..b34f6abe
 +      continue;
 +    }
 +    nslot++;
++    checkmclim(as);  /* Up to 4 instructions per argument. */
 +    ir = IR(ref);
 +    if (freg != RID_NONE) rset_clear(allow, freg);
 +    if (irt_isfp(ir->t)) {
@@ -2488,7 +2529,7 @@ index 7899720e..da2ad739 100644
        did = lj_ccall_ctid_vararg(cts, o);  /* Infer vararg type. */
      }
 diff --git a/src/lj_dispatch.c b/src/lj_dispatch.c
-index c63ad3e4..80438786 100644
+index c63ad3e4..b2437fc2 100644
 --- a/src/lj_dispatch.c
 +++ b/src/lj_dispatch.c
 @@ -49,11 +49,18 @@ LJ_FUNCA_NORET void LJ_FASTCALL lj_ffh_coroutine_wrap_err(lua_State *L,
@@ -2510,6 +2551,24 @@ index c63ad3e4..80438786 100644
  #endif
  
  /* Initialize instruction dispatch table and hot counters. */
+@@ -264,10 +271,15 @@ int luaJIT_setmode(lua_State *L, int idx, int mode)
+     if ((mode & LUAJIT_MODE_FLUSH)) {
+       lj_trace_flushall(L);
+     } else {
+-      if (!(mode & LUAJIT_MODE_ON))
++      if (!(mode & LUAJIT_MODE_ON)) {
+ 	G2J(g)->flags &= ~(uint32_t)JIT_F_ON;
+-      else
++      } else {
++#if LJ_TARGET_S390X
++	if (!(G2J(g)->flags & JIT_F_Z196))
++	  return 0;  /* The JIT needs z196 instructions. */
++#endif
+ 	G2J(g)->flags |= (uint32_t)JIT_F_ON;
++      }
+       lj_dispatch_update(g, 0);
+     }
+     break;
 diff --git a/src/lj_dispatch.h b/src/lj_dispatch.h
 index 8e9ce2d0..33c1005f 100644
 --- a/src/lj_dispatch.h
@@ -2857,10 +2916,24 @@ index 02d6f16a..5b345d0a 100644
  };
  
 diff --git a/src/lj_jit.h b/src/lj_jit.h
-index af50e5c1..8b6d9c47 100644
+index af50e5c1..49a67932 100644
 --- a/src/lj_jit.h
 +++ b/src/lj_jit.h
-@@ -166,6 +166,8 @@ typedef enum {
+@@ -67,6 +67,13 @@
+ #endif
+ #endif
+ 
++#elif LJ_TARGET_S390X
++
++/* The backend emits z196 instructions (ARK, LOCR, ...). */
++#define JIT_F_Z196		(JIT_F_CPU << 0)
++
++#define JIT_F_CPUSTRING		"\4z196"
++
+ #else
+ 
+ #define JIT_F_CPUSTRING		""
+@@ -166,6 +173,8 @@ typedef enum {
  /* Machine code type. */
  #if LJ_TARGET_X86ORX64
  typedef uint8_t MCode;

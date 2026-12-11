@@ -552,10 +552,10 @@ index 00000000..a35a02ac
 +#endif
 diff --git a/dynasm/dasm_s390x.lua b/dynasm/dasm_s390x.lua
 new file mode 100644
-index 00000000..a0722438
+index 00000000..ce157744
 --- /dev/null
 +++ b/dynasm/dasm_s390x.lua
-@@ -0,0 +1,1649 @@
+@@ -0,0 +1,1646 @@
 +------------------------------------------------------------------------------
 +-- DynASM s390x module.
 +--
@@ -1075,7 +1075,7 @@ index 00000000..a0722438
 +    if not is_int8(imm_val) and not is_uint8(imm_val) then
 +      werror("Immediate value out of range: ", imm_val)
 +    end
-+    return imm_val, nil
++    return band(imm_val, 0xff), nil
 +  end
 +  return 0, function() waction("IMM8", nil, imm) end
 +end
@@ -1855,14 +1855,14 @@ index 00000000..a0722438
 +    waction("REL_"..mode, n, s)
 +  elseif p == "RI-c" then
 +    if #params > 1 then
-+      op1 = op1 + shl(parse_num(params[1]), 4)
++      op1 = op1 + shl(parse_condition_mask(params[1]), 4)
 +    end
 +    wputhw(op1)
 +    local mode, n, s = parse_label(params[#params])
 +    waction("REL_"..mode, n, s)
 +  elseif p == "RIE-e" then
 +    op0 = op0 + shl(parse_reg(params[1]), 4) + parse_reg(params[2])
-+    wputhw1(op0)
++    wputhw(op0)
 +    local mode, n, s = parse_label(params[3])
 +    waction("REL_"..mode, n, s)
 +    wputhw(op2)
@@ -1877,7 +1877,7 @@ index 00000000..a0722438
 +    waction("REL_"..mode, n, s)
 +  elseif p == "RIL-c" then
 +    if #params > 1 then
-+      op0 = op0 + shl(parse_num(params[1]), 4)
++      op0 = op0 + shl(parse_condition_mask(params[1]), 4)
 +    end
 +    wputhw(op0)
 +    local mode, n, s = parse_label(params[#params])
@@ -1911,15 +1911,12 @@ index 00000000..a0722438
 +    end
 +    wputhw(op2)
 +  elseif p == "RS-a" then
++    local d, b, a = parse_mem_b(params[3] or params[2])
++    op1 = op1 + shl(parse_reg(params[1]), 4)
 +    if (params[3]) then
-+      local d, b, a = parse_mem_b(params[3])
-+      op1 = op1 + shl(parse_reg(params[1]), 4) + parse_reg(params[2])
-+      op2 = op2 + shl(b, 12) + d
-+    else
-+      local d, b, a = parse_mem_b(params[2])
-+      op1 = op1 + shl(parse_reg(params[1]), 4)
-+      op2 = op2 + shl(b, 12) + d
++      op1 = op1 + parse_reg(params[2])
 +    end
++    op2 = op2 + shl(b, 12) + d
 +    wputhw(op1); wputhw(op2)
 +    if a then a() end
 +  elseif p == "RS-b" then
@@ -1950,7 +1947,7 @@ index 00000000..a0722438
 +  elseif p == "RX-b" then
 +    local d, x, b, a = parse_mem_bx(params[#params])
 +    if #params > 1 then
-+      op1 = op1 + shl(parse_num(params[1]), 4)
++      op1 = op1 + shl(parse_condition_mask(params[1]), 4)
 +    end
 +    op1 = op1 + x
 +    op2 = op2 + shl(b, 12) + d
@@ -2002,7 +1999,7 @@ index 00000000..a0722438
 +    parse_imm16(params[2])
 +  elseif p == "SIY" then
 +    local imm8, iact = parse_imm8(params[2])
-+    op0 = op0 + shl(imm8, 8)
++    op0 = op0 + imm8
 +    wputhw(op0)
 +    if iact then iact() end
 +    local d, b, a = parse_mem_by(params[1])
