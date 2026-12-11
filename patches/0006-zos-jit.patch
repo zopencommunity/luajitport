@@ -608,10 +608,10 @@ index fd4e7116..014f9542 100644
  {
 diff --git a/src/lj_asm_s390x.h b/src/lj_asm_s390x.h
 new file mode 100644
-index 00000000..88687b2a
+index 00000000..9f05e028
 --- /dev/null
 +++ b/src/lj_asm_s390x.h
-@@ -0,0 +1,1889 @@
+@@ -0,0 +1,1928 @@
 +/*
 +** s390x IR assembler (SSA IR -> machine code).
 +** Copyright (C) 2005-2026 Mike Pall. See Copyright Notice in luajit.h
@@ -1650,6 +1650,11 @@ index 00000000..88687b2a
 +  case IRT_U16: return S390I_LLGH;
 +  case IRT_NUM: return S390I_LDY;
 +  case IRT_FLOAT: return S390I_LEY;
++  /* A uint32_t is zero-extended: the recorder omits the CONV from u32 to
++  ** u64 on 64 bit targets (like x64 and arm64, whose 32 bit loads clear
++  ** the high half).
++  */
++  case IRT_U32: return S390I_LLGF;
 +  default: return irt_is64(ir->t) ? S390I_LG : S390I_LY;
 +  }
 +}
@@ -1665,12 +1670,13 @@ index 00000000..88687b2a
 +  }
 +}
 +
-+/* xr = zero-extended 32 bit index * 8 (risbgn xr,idx,29,60+zero,3). */
++/* xr = zero-extended 32 bit index * 8 (llgfr xr,idx; sllg xr,xr,3).
++** z196 has no RISBGN (zEC12), and neither instruction sets the CC.
++*/
 +static void asm_fusexidx(ASMState *as, Reg xr, Reg idx)
 +{
-+  emit_ins(as, S390I_RISBGN | S390F_RR1(xr) | S390F_RR2(idx) |
-+	       ((S390Ins)29 << 24) | ((S390Ins)(0x80|60) << 16) |
-+	       ((S390Ins)3 << 8));
++  emit_rsy(as, S390I_SLLG, xr, xr, 0, 3);
++  emit_rre(as, S390I_LLGFR, xr, idx);
 +}
 +
 +/* Array reference: dest = &array[idx]. */
@@ -1777,6 +1783,8 @@ index 00000000..88687b2a
 +      key = ra_alloc1(as, refkey, allow);
 +    }
 +  }
++
++  checkmclim(as);  /* The hash calculation below has up to 30 instructions. */
 +
 +  /* Load main position relative to tab->node into dest. */
 +  khash = isk ? ir_khash(as, irkey) : 1;
@@ -1944,12 +1952,33 @@ index 00000000..88687b2a
 +  asm_fusexref(as, asm_fxloadins(ir), dest, ir->op1, RSET_GPR);
 +}
 +
++/* Whether a 64 bit store gets a 32 bit integer: the recorder omits the CONV
++** from u32 to u64 on 64 bit targets (see asm_fxloadins()).
++*/
++static int asm_isint32(ASMState *as, IRRef ref)
++{
++  IRType1 t = IR(ref)->t;
++  return !irt_is64(t) && !irt_isfp(t);
++}
++
++/* Extend the 32 bit integer ref (in src) to 64 bits in RID_TMP. */
++static void asm_ext64tmp(ASMState *as, IRRef ref, Reg src)
++{
++  emit_rre(as, irt_isu32(IR(ref)->t) ? S390I_LLGFR : S390I_LGFR,
++	   RID_TMP, src);
++}
++
 +static void asm_xstore(ASMState *as, IRIns *ir)
 +{
 +  if (ir->r != RID_SINK) {
 +    Reg src = ra_alloc1(as, ir->op2, irt_isfp(ir->t) ? RSET_FPR : RSET_GPR);
-+    asm_fusexref(as, asm_fxstoreins(ir), src, ir->op1,
-+		 rset_exclude(RSET_GPR, src));
++    S390Ins ins = asm_fxstoreins(ir);
++    if (ins == S390I_STG && asm_isint32(as, ir->op2)) {
++      asm_fusexref(as, ins, RID_TMP, ir->op1, rset_exclude(RSET_GPR, src));
++      asm_ext64tmp(as, ir->op2, src);
++    } else {
++      asm_fusexref(as, ins, src, ir->op1, rset_exclude(RSET_GPR, src));
++    }
 +  }
 +}
 +
@@ -1973,7 +2002,12 @@ index 00000000..88687b2a
 +    int32_t ofs = sizeof(GCcdata);
 +    Reg r = ra_alloc1(as, ir->op2, allow);
 +    lj_assertA(sz == 4 || sz == 8, "bad CNEWI size %d", sz);
-+    emit_lso(as, sz == 8 ? S390I_STG : S390I_STY, r, RID_RET, ofs);
++    if (sz == 8 && asm_isint32(as, ir->op2)) {
++      emit_lso(as, S390I_STG, RID_TMP, RID_RET, ofs);
++      asm_ext64tmp(as, ir->op2, r);
++    } else {
++      emit_lso(as, sz == 8 ? S390I_STG : S390I_STY, r, RID_RET, ofs);
++    }
 +  } else if (ir->op2 != REF_NIL) {  /* Create VLA/VLS/aligned cdata. */
 +    ci = &lj_ir_callinfo[IRCALL_lj_cdata_newv];
 +    args[0] = ASMREF_L;     /* lua_State *L */
@@ -2184,6 +2218,11 @@ index 00000000..88687b2a
 +      Reg left = ra_alloc1(as, lref, RSET_GPR);
 +      emit_rre(as, (ir->op2 & IRCONV_SEXT) ? S390I_LGFR : S390I_LLGFR,
 +	       dest, left);
++    } else if (irt_isu32(ir->t) && st64) {
++      /* 64 to 32 bit truncation to uint32_t: clear the high half, as the
++      ** value may be used as 64 bit without a CONV (see asm_fxloadins()).
++      */
++      emit_rre(as, S390I_LLGFR, dest, ra_alloc1(as, lref, RSET_GPR));
 +    } else {
 +      /* 64/64 or 32/32 bit no-op (cast), or 64 to 32 bit truncation (the
 +      ** low half is the 32 bit value).
