@@ -568,10 +568,10 @@ index fd4e7116..014f9542 100644
  {
 diff --git a/src/lj_asm_s390x.h b/src/lj_asm_s390x.h
 new file mode 100644
-index 00000000..a943b883
+index 00000000..b34f6abe
 --- /dev/null
 +++ b/src/lj_asm_s390x.h
-@@ -0,0 +1,1884 @@
+@@ -0,0 +1,1888 @@
 +/*
 +** s390x IR assembler (SSA IR -> machine code).
 +** Copyright (C) 2005-2026 Mike Pall. See Copyright Notice in luajit.h
@@ -1263,7 +1263,7 @@ index 00000000..a943b883
 +#endif
 +
 +static void asm_gencallx(ASMState *as, const CCallInfo *ci, IRRef *args,
-+			 Reg freg)
++			 Reg freg, int ffi)
 +{
 +  uint32_t n, nargs = CCI_XNARGS(ci);
 +  Reg gpr, fpr = REGARG_FIRSTFPR;
@@ -1275,6 +1275,9 @@ index 00000000..a943b883
 +  ** int args (lj_vm_xpcall_f: r2, r3 stay). Everything else goes through
 +  ** asm_gencall_xpm(). So do variadic FP args, which are passed only in
 +  ** their slot (the recorder puts a 0 marker before the variadic args).
++  ** FFI calls (ffi != 0) always go through asm_gencall_xpm(): C runtime
++  ** functions such as printf or atof check the PPA1 of their caller, and
++  ** only a C caller (lj_vm_xpcall_ci/cd) has one.
 +  */
 +  uint32_t nfp = 0, nint = 0, fpfirst = 0;
 +  int fplast = 1, va = 0, fpva = 0;
@@ -1292,7 +1295,7 @@ index 00000000..a943b883
 +  }
 +  if (ci == &lj_ir_callinfo[IRCALL_lj_vm_next]) {  /* VM code, ELF conv. */
 +    emit_call(as, (ASMFunction)(void *)asm_vmcode(lj_vm_next));
-+  } else if (fpva ||
++  } else if (ffi || fpva ||
 +	     !((fplast && nint <= REGARG_NUMGPR && nfp <= REGARG_NUMFPR) ||
 +	       (nfp == 1 && fpfirst == 1 && nint <= 2))) {
 +    asm_gencall_xpm(as, ci, args, freg,
@@ -1309,6 +1312,7 @@ index 00000000..a943b883
 +      emit_loadu64(as, RID_R1, (uint64_t)(uintptr_t)ci->func);
 +  }
 +#else
++  UNUSED(ffi);
 +  if (freg != RID_NONE)
 +    emit_rr(as, S390I_BASR, RID_LR, freg);
 +  else if (ci->func)
@@ -1349,7 +1353,7 @@ index 00000000..a943b883
 +
 +static void asm_gencall(ASMState *as, const CCallInfo *ci, IRRef *args)
 +{
-+  asm_gencallx(as, ci, args, RID_NONE);
++  asm_gencallx(as, ci, args, RID_NONE, 0);
 +}
 +
 +/* Setup result reg/sp for call. Evict scratch regs. */
@@ -1400,7 +1404,7 @@ index 00000000..a943b883
 +    freg = ra_alloc1(as, func, RSET_RANGE(RID_R7, RID_R13+1) & ~RSET_FIXED);
 +    ci.func = (ASMFunction)(void *)0;
 +  }
-+  asm_gencallx(as, &ci, args, freg);
++  asm_gencallx(as, &ci, args, freg, 1);
 +}
 +
 +/* -- GC handling --------------------------------------------------------- */
