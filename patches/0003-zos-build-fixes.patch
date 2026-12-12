@@ -1,0 +1,37 @@
+From 95095804f2764837c287ba392751f6c8b01396d1 Mon Sep 17 00:00:00 2001
+From: Mike Grossmann <mike.grossmann.de@gmail.com>
+Date: Wed, 9 Dec 2026 22:08:33 +0100
+Subject: [PATCH 2/2] z/OS: build fixes, read scripts in text mode
+
+- Makefile: no -Wl,-E for OS/390.
+- lj_prng.c: O_CLOEXEC may be missing.
+- lj_load.c: open files in text mode on z/OS so tagged EBCDIC scripts
+  are converted.
+
+Signed-off-by: Mike Grossmann <mike.grossmann.de@gmail.com>
+---
+ src/lj_load.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/lj_load.c b/src/lj_load.c
+index ce7814bc..67963520 100644
+--- a/src/lj_load.c
++++ b/src/lj_load.c
+@@ -104,7 +104,14 @@ LUALIB_API int luaL_loadfilex(lua_State *L, const char *filename,
+   int err = 0;
+   if (filename) {
+     chunkname = lua_pushfstring(L, "@%s", filename);
++#if LJ_TARGET_ZOS
++    /* Text mode: z/OS converts tagged text files (e.g. IBM-1047) to the
++    ** program's code page. Binary and untagged files are read unchanged.
++    */
++    ctx.fp = fopen(filename, "r");
++#else
+     ctx.fp = fopen(filename, "rb");
++#endif
+     if (ctx.fp == NULL) {
+       L->top--;
+       lua_pushfstring(L, "cannot open %s: %s", filename, strerror(errno));
+-- 
+2.54.0 (Apple Git-157)
+

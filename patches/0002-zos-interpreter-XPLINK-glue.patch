@@ -1,0 +1,1036 @@
+From 4365cf5a7cfbafa79a179ff63d437b8d287503f7 Mon Sep 17 00:00:00 2001
+From: Mike Grossmann <mike.grossmann.de@gmail.com>
+Date: Wed, 9 Dec 2026 22:04:41 +0100
+Subject: [PATCH 1/2] z/OS: interpreter support (XPLINK64 glue, HLASM VM
+ output)
+
+Keep the s390x interpreter's ELF-like register conventions and convert at
+the C boundaries:
+- C -> VM: XPLINK entry thunks (xp_vm_*) exported as lj_vm_*.
+- VM -> C: ->vm_xpcall via function descriptors from the GOT (as MIPS).
+- buildvm -m hlasm emits the VM as plain bytes for 'as -mgoff'.
+- Code addresses of VM labels are taken from their descriptors in C.
+
+Signed-off-by: Mike Grossmann <mike.grossmann.de@gmail.com>
+---
+ src/Makefile           |  23 +++-
+ src/host/buildvm.c     |   3 +
+ src/host/buildvm.h     |   3 +-
+ src/host/buildvm_asm.c |  71 +++++++++++
+ src/lj_arch.h          |  11 +-
+ src/lj_dispatch.c      |   4 +-
+ src/lj_dispatch.h      |   8 +-
+ src/lj_prng.c          |   3 +
+ src/lj_vm.h            |  33 ++++-
+ src/lj_vmmath.c        |   2 +-
+ src/vm_s390x.dasc      | 281 +++++++++++++++++++++++++++++++++--------
+ 11 files changed, 376 insertions(+), 66 deletions(-)
+
+diff --git a/src/Makefile b/src/Makefile
+index 9cce08b4..d1beedd8 100644
+--- a/src/Makefile
++++ b/src/Makefile
+@@ -349,7 +349,9 @@ else
+   endif
+   ifneq (SunOS,$(TARGET_SYS))
+     ifneq (PS3,$(TARGET_SYS))
+-      TARGET_XLDFLAGS+= -Wl,-E
++      ifneq (OS/390,$(TARGET_SYS))
++        TARGET_XLDFLAGS+= -Wl,-E
++      endif
+     endif
+   endif
+   ifeq (Linux,$(TARGET_SYS))
+@@ -489,6 +491,10 @@ endif
+ endif
+ endif
+ 
++ifneq (,$(findstring LJ_TARGET_ZOS 1,$(TARGET_TESTARCH)))
++  DASM_AFLAGS+= -D ZOS
++endif
++
+ DASM_FLAGS= $(DASM_XFLAGS) $(DASM_AFLAGS)
+ DASM_DASC= vm_$(DASM_ARCH).dasc
+ 
+@@ -513,6 +519,14 @@ LJVM_O= lj_vm.o
+ LJVM_BOUT= $(LJVM_S)
+ LJVM_MODE= elfasm
+ 
++# z/OS: the VM is emitted as HLASM source and assembled to GOFF.
++ifneq (,$(findstring LJ_ABI_XPLINK 1,$(TARGET_TESTARCH)))
++  LJVM_S= lj_vm.s
++  LJVM_BOUT= $(LJVM_S)
++  LJVM_MODE= hlasm
++  HLASM= as -mgoff
++endif
++
+ LJLIB_O= lib_base.o lib_math.o lib_bit.o lib_string.o lib_table.o \
+ 	 lib_io.o lib_os.o lib_package.o lib_debug.o lib_jit.o lib_ffi.o \
+ 	 lib_buffer.o
+@@ -723,6 +737,13 @@ lj_folddef.h: $(BUILDVM_T) lj_opt_fold.c
+ 	$(Q)$(TARGET_DYNCC) $(TARGET_ACFLAGS) -c -o $(@:.o=_dyn.o) $<
+ 	$(Q)$(TARGET_CC) $(TARGET_ACFLAGS) -c -o $@ $<
+ 
++ifeq (hlasm,$(LJVM_MODE))
++$(LJVM_O): $(LJVM_S)
++	$(E) "HLASM     $@"
++	$(Q)$(HLASM) -o $@ $<
++	$(Q)cp $@ $(@:.o=_dyn.o)
++endif
++
+ %.o: %.S
+ 	$(E) "ASM       $@"
+ 	$(Q)$(TARGET_DYNCC) $(TARGET_ASFLAGS) -c -o $(@:.o=_dyn.o) $<
+diff --git a/src/host/buildvm.c b/src/host/buildvm.c
+index 4216e2e1..f2008d55 100644
+--- a/src/host/buildvm.c
++++ b/src/host/buildvm.c
+@@ -494,6 +494,9 @@ int main(int argc, char **argv)
+   case BUILD_peobj:
+     emit_peobj(ctx);
+     break;
++  case BUILD_hlasm:
++    emit_hlasm(ctx);
++    break;
+   case BUILD_raw:
+     emit_raw(ctx);
+     break;
+diff --git a/src/host/buildvm.h b/src/host/buildvm.h
+index cfdadc2c..15df52d2 100644
+--- a/src/host/buildvm.h
++++ b/src/host/buildvm.h
+@@ -39,7 +39,7 @@ struct dasm_State;
+ 
+ /* Build modes. */
+ #define BUILDDEF(_) \
+-  _(elfasm) _(coffasm) _(machasm) _(peobj) _(raw) \
++  _(elfasm) _(coffasm) _(machasm) _(peobj) _(raw) _(hlasm) \
+   _(bcdef) _(ffdef) _(libdef) _(recdef) _(vmdef) \
+   _(folddef)
+ 
+@@ -92,6 +92,7 @@ typedef struct BuildCtx {
+ extern void owrite(BuildCtx *ctx, const void *ptr, size_t sz);
+ extern void emit_asm(BuildCtx *ctx);
+ extern void emit_peobj(BuildCtx *ctx);
++extern void emit_hlasm(BuildCtx *ctx);
+ extern void emit_lib(BuildCtx *ctx);
+ extern void emit_fold(BuildCtx *ctx);
+ 
+diff --git a/src/host/buildvm_asm.c b/src/host/buildvm_asm.c
+index b041e1fd..fcaa7248 100644
+--- a/src/host/buildvm_asm.c
++++ b/src/host/buildvm_asm.c
+@@ -406,3 +406,74 @@ void emit_asm(BuildCtx *ctx)
+   fprintf(ctx->fp, "\n");
+ }
+ 
++
++/* -- z/OS HLASM output --------------------------------------------------- */
++
++/*
++** Emit HLASM source for z/OS (assemble with: as -mgoff).
++** The code is emitted as plain bytes. It must not contain relocations: the
++** z/OS interpreter calls C functions through the GOT (see vm_s390x.dasc).
++** Every global label is exported as an XPLINK code entry. A label xp_<name>
++** is the XPLINK entry point for the interpreter function <name>: it is
++** exported as lj_<name> in place of the interpreter-internal label.
++*/
++static int hlasm_skip(BuildCtx *ctx, const char *name)
++{
++  int i;
++  char xp[256];
++  if (strncmp(name, "lj_", 3) || !strncmp(name, "lj_xp_", 6)) return 0;
++  sprintf(xp, "lj_xp_%s", name+3);
++  for (i = 0; i < ctx->nsym; i++)
++    if (!strcmp(ctx->sym[i].name, xp)) return 1;
++  return 0;
++}
++
++static const char *hlasm_extname(const char *name)
++{
++  static char buf[256];
++  if (!strncmp(name, "lj_xp_", 6)) {
++    sprintf(buf, "lj_%s", name+6);
++    return buf;
++  }
++  return name;
++}
++
++void emit_hlasm(BuildCtx *ctx)
++{
++  int i;
++  if (ctx->nreloc) {
++    fprintf(stderr, "Error: hlasm mode does not support relocations (%s)\n",
++	    ctx->relocsym[ctx->reloc[0].sym]);
++    exit(1);
++  }
++  fprintf(ctx->fp,
++    "* Generated by buildvm from buildvm_%s.dasc. DO NOT EDIT.\n"
++    "LJVMCODE CSECT\n"
++    "LJVMCODE AMODE 64\n"
++    "LJVMCODE RMODE ANY\n", ctx->dasm_arch);
++  /* Declarations for the exported labels (the begin label is at offset 0). */
++  for (i = -1; i < ctx->nsym; i++) {
++    const char *name = i < 0 ? ctx->beginsym : ctx->sym[i].name;
++    if (!*name || hlasm_skip(ctx, name)) continue;
++    fprintf(ctx->fp,
++      "LJV%05d ALIAS C'%s'\n"
++      "         ENTRY LJV%05d\n"
++      "LJV%05d XATTR LINKAGE(XPLINK),SCOPE(X),REFERENCE(CODE)\n",
++      i+1, hlasm_extname(name), i+1, i+1);
++  }
++  fprintf(ctx->fp, "LJV00000 DS    0H\n");
++  for (i = -1; i < ctx->nsym; i++) {
++    int32_t ofs = i < 0 ? 0 : ctx->sym[i].ofs;
++    int32_t next = i+1 < ctx->nsym ? ctx->sym[i+1].ofs : (int32_t)ctx->codesz;
++    if (i >= 0 && *ctx->sym[i].name && !hlasm_skip(ctx, ctx->sym[i].name))
++      fprintf(ctx->fp, "LJV%05d DS    0H\n", i+1);
++    while (ofs < next) {
++      int n = next - ofs > 16 ? 16 : next - ofs, j;
++      fprintf(ctx->fp, "         DC    XL%d'", n);
++      for (j = 0; j < n; j++) fprintf(ctx->fp, "%02X", ctx->code[ofs+j]);
++      fprintf(ctx->fp, "'\n");
++      ofs += n;
++    }
++  }
++  fprintf(ctx->fp, "         END\n");
++}
+diff --git a/src/lj_arch.h b/src/lj_arch.h
+index 29d9a2f2..4d793f13 100644
+--- a/src/lj_arch.h
++++ b/src/lj_arch.h
+@@ -103,6 +103,9 @@
+ #elif defined(__GNU__)
+ #define LJ_TARGET_HURD		1
+ #define LUAJIT_OS	LUAJIT_OS_POSIX
++#elif defined(__MVS__)
++#define LJ_TARGET_ZOS		1
++#define LUAJIT_OS	LUAJIT_OS_POSIX
+ #else
+ #define LUAJIT_OS	LUAJIT_OS_OTHER
+ #endif
+@@ -485,6 +488,12 @@
+ #define LJ_ARCH_BITS		64
+ #define LJ_ARCH_ENDIAN		LUAJIT_BE
+ #define LJ_TARGET_S390X		1
++#if LJ_TARGET_ZOS
++/* z/OS uses the XPLINK64 ABI. The interpreter keeps the ELF register
++** conventions internally and converts at the C boundaries (see vm_s390x.dasc).
++*/
++#define LJ_ABI_XPLINK		1
++#endif
+ /* On s390x, _Unwind_SetGR can only be used with call-saved registers.
+    Use %r7 as EH return register; value will be moved into %r2 by the handler.  */
+ #define LJ_TARGET_EHRETREG	7
+@@ -731,7 +740,7 @@ extern void *LJ_WIN_LOADLIBA(const char *path);
+ #endif
+ #endif
+ 
+-#if defined(LUAJIT_NO_UNWIND) || __GNU_COMPACT_EH__ || defined(__symbian__) || LJ_TARGET_IOS || LJ_TARGET_PS3 || LJ_TARGET_PS4 || LJ_TARGET_PS5
++#if defined(LUAJIT_NO_UNWIND) || __GNU_COMPACT_EH__ || defined(__MVS__) || defined(__symbian__) || LJ_TARGET_IOS || LJ_TARGET_PS3 || LJ_TARGET_PS4 || LJ_TARGET_PS5
+ #define LJ_NO_UNWIND		1
+ #endif
+ 
+diff --git a/src/lj_dispatch.c b/src/lj_dispatch.c
+index 9879a95b..c63ad3e4 100644
+--- a/src/lj_dispatch.c
++++ b/src/lj_dispatch.c
+@@ -38,7 +38,7 @@ LJ_STATIC_ASSERT(GG_NUM_ASMFF == FF_NUM_ASMFUNC);
+ 
+ /* -- Dispatch table management ------------------------------------------- */
+ 
+-#if LJ_TARGET_MIPS
++#if LJ_TARGET_MIPS || LJ_ABI_XPLINK
+ #include <math.h>
+ LJ_FUNCA_NORET void LJ_FASTCALL lj_ffh_coroutine_wrap_err(lua_State *L,
+ 							  lua_State *co);
+@@ -76,7 +76,7 @@ void lj_dispatch_init(GG_State *GG)
+   GG->g.bc_cfunc_ext = GG->g.bc_cfunc_int = BCINS_AD(BC_FUNCC, LUA_MINSTACK, 0);
+   for (i = 0; i < GG_NUM_ASMFF; i++)
+     GG->bcff[i] = BCINS_AD(BC__MAX+i, 0, 0);
+-#if LJ_TARGET_MIPS
++#if LJ_TARGET_MIPS || LJ_ABI_XPLINK
+   memcpy(GG->got, dispatch_got, LJ_GOT__MAX*sizeof(ASMFunction *));
+ #endif
+ }
+diff --git a/src/lj_dispatch.h b/src/lj_dispatch.h
+index 755590e6..8e9ce2d0 100644
+--- a/src/lj_dispatch.h
++++ b/src/lj_dispatch.h
+@@ -12,8 +12,10 @@
+ #include "lj_jit.h"
+ #endif
+ 
+-#if LJ_TARGET_MIPS
+-/* Need our own global offset table for the dreaded MIPS calling conventions. */
++#if LJ_TARGET_MIPS || LJ_ABI_XPLINK
++/* Need our own global offset table for the dreaded MIPS calling conventions.
++** z/OS XPLINK: C functions are called via function descriptors from here.
++*/
+ 
+ #ifndef _LJ_VM_H
+ LJ_ASMF int32_t LJ_FASTCALL lj_vm_modi(int32_t a, int32_t b);
+@@ -94,7 +96,7 @@ typedef struct GG_State {
+   /* Make g reachable via K12 encoded DISPATCH-relative addressing. */
+   uint8_t align1[(16-sizeof(global_State))&15];
+ #endif
+-#if LJ_TARGET_MIPS
++#if LJ_TARGET_MIPS || LJ_ABI_XPLINK
+   ASMFunction got[LJ_GOT__MAX];		/* Global offset table. */
+ #endif
+ #if LJ_HASJIT
+diff --git a/src/lj_prng.c b/src/lj_prng.c
+index 6e5a9921..632ebd19 100644
+--- a/src/lj_prng.c
++++ b/src/lj_prng.c
+@@ -227,6 +227,9 @@ int LJ_FASTCALL lj_prng_seed_secure(PRNGState *rs)
+   ** or the OS ran out of file descriptors.
+   */
+   {
++#ifndef O_CLOEXEC
++#define O_CLOEXEC	0	/* E.g. z/OS. The fd is closed right away. */
++#endif
+     int fd = open("/dev/urandom", O_RDONLY|O_CLOEXEC);
+     if (fd != -1) {
+       ssize_t n = read(fd, rs->u, sizeof(rs->u));
+diff --git a/src/lj_vm.h b/src/lj_vm.h
+index b8ac3db6..3f2eb58d 100644
+--- a/src/lj_vm.h
++++ b/src/lj_vm.h
+@@ -64,7 +64,8 @@ LJ_ASMF char lj_vm_exit_handler[];
+ LJ_ASMF char lj_vm_exit_interp[];
+ 
+ /* Internal math helper functions. */
+-#if LJ_TARGET_PPC || LJ_TARGET_ARM64 || (LJ_TARGET_MIPS && LJ_ABI_SOFTFP)
++#if LJ_TARGET_PPC || LJ_TARGET_ARM64 || (LJ_TARGET_MIPS && LJ_ABI_SOFTFP) || \
++    LJ_ABI_XPLINK
+ #define lj_vm_floor	floor
+ #define lj_vm_ceil	ceil
+ #else
+@@ -90,7 +91,7 @@ LJ_ASMF void lj_vm_floor_sse(void);
+ LJ_ASMF void lj_vm_ceil_sse(void);
+ LJ_ASMF void lj_vm_trunc_sse(void);
+ #endif
+-#if LJ_TARGET_PPC || LJ_TARGET_ARM64
++#if LJ_TARGET_PPC || LJ_TARGET_ARM64 || LJ_ABI_XPLINK
+ #define lj_vm_trunc	trunc
+ #else
+ LJ_ASMF LJ_CONSTF double lj_vm_trunc(double);
+@@ -114,7 +115,35 @@ LJ_ASMF void lj_cont_hook(void);  /* Continue from hook yield. */
+ LJ_ASMF void lj_cont_stitch(void);  /* Trace stitching. */
+ 
+ /* Start of the ASM code. */
++#if LJ_ABI_XPLINK
++LJ_ASMF void lj_vm_asm_begin(void);
++#else
+ LJ_ASMF char lj_vm_asm_begin[];
++#endif
++
++#if LJ_ABI_XPLINK
++/*
++** z/OS XPLINK: a C function pointer points to a function descriptor
++** (environment, entry point), not to code. The interpreter labels that C
++** only uses as code addresses (dispatch targets, continuations) are taken
++** from the entry point word of their descriptors.
++*/
++#define LJ_VMCODE(f)	(((void **)(void *)(f))[1])
++#define lj_vm_asm_begin	((char *)LJ_VMCODE(lj_vm_asm_begin))
++#define lj_cont_cat	(*(ASMFunction)LJ_VMCODE(lj_cont_cat))
++#define lj_cont_ra	(*(ASMFunction)LJ_VMCODE(lj_cont_ra))
++#define lj_cont_nop	(*(ASMFunction)LJ_VMCODE(lj_cont_nop))
++#define lj_cont_condt	(*(ASMFunction)LJ_VMCODE(lj_cont_condt))
++#define lj_cont_condf	(*(ASMFunction)LJ_VMCODE(lj_cont_condf))
++#define lj_cont_hook	(*(ASMFunction)LJ_VMCODE(lj_cont_hook))
++#define lj_cont_stitch	(*(ASMFunction)LJ_VMCODE(lj_cont_stitch))
++#define lj_vm_record	(*(ASMFunction)LJ_VMCODE(lj_vm_record))
++#define lj_vm_inshook	(*(ASMFunction)LJ_VMCODE(lj_vm_inshook))
++#define lj_vm_rethook	(*(ASMFunction)LJ_VMCODE(lj_vm_rethook))
++#define lj_vm_callhook	(*(ASMFunction)LJ_VMCODE(lj_vm_callhook))
++#define lj_vm_profhook	(*(ASMFunction)LJ_VMCODE(lj_vm_profhook))
++#define lj_vm_IITERN	(*(ASMFunction)LJ_VMCODE(lj_vm_IITERN))
++#endif
+ 
+ /* Bytecode offsets are relative to lj_vm_asm_begin. */
+ #define makeasmfunc(ofs) lj_ptr_sign((ASMFunction)(lj_vm_asm_begin + (ofs)), 0)
+diff --git a/src/lj_vmmath.c b/src/lj_vmmath.c
+index 603b913e..59f87240 100644
+--- a/src/lj_vmmath.c
++++ b/src/lj_vmmath.c
+@@ -74,7 +74,7 @@ double lj_vm_foldarith(double x, double y, int op)
+ 
+ /* -- Helper functions for generated machine code ------------------------- */
+ 
+-#if (LJ_HASJIT && !(LJ_TARGET_ARM || LJ_TARGET_ARM64 || LJ_TARGET_PPC)) || LJ_TARGET_MIPS
++#if (LJ_HASJIT && !(LJ_TARGET_ARM || LJ_TARGET_ARM64 || LJ_TARGET_PPC)) || LJ_TARGET_MIPS || LJ_ABI_XPLINK
+ int32_t LJ_FASTCALL lj_vm_modi(int32_t a, int32_t b)
+ {
+   uint32_t y, ua, ub;
+diff --git a/src/vm_s390x.dasc b/src/vm_s390x.dasc
+index 62bbfc32..7f0b2ae7 100644
+--- a/src/vm_s390x.dasc
++++ b/src/vm_s390x.dasc
+@@ -191,7 +191,54 @@
+ |  ins_callt
+ |.endmacro
+ |
++|// Calls from the interpreter into C.
++|// On z/OS the C side uses the XPLINK64 ABI. The interpreter keeps its own
++|// (ELF-like) register conventions and calls C through ->vm_xpcall, which
++|// converts the arguments. C functions are reached via function descriptors
++|// taken from the GOT in GG_State (see GOTDEF in lj_dispatch.h).
++|.if ZOS
++|.macro ccall, name
++|  lg TMPR1, (DISPATCH_GOT(name))(DISPATCH)
++|  brasl r14, ->vm_xpcall
++|.endmacro
++|// For C functions whose first argument is a double (ldexp, frexp, modf):
++|// the following integer/pointer argument is already in the right register.
++|.macro ccall_f, name
++|  lg TMPR1, (DISPATCH_GOT(name))(DISPATCH)
++|  brasl r14, ->vm_xpcall_f
++|.endmacro
++|// Call through a C function pointer (a function descriptor) in a register.
++|.macro ccallr, reg
++|  lgr TMPR1, reg
++|  brasl r14, ->vm_xpcall
++|.endmacro
++|.else
++|.macro ccall, name
++|  ccall name
++|.endmacro
++|.macro ccall_f, name
++|  ccall name
++|.endmacro
++|.macro ccallr, reg
++|  basr r14, reg
++|.endmacro
++|.endif
++|
++|// Return from a leaf helper that C calls directly (result in r2).
++|.macro ret_c
++|.if ZOS
++|  lgr r3, r2				// XPLINK returns in r3.
++|  b 2(r7)				// XPLINK return: skip the NOP after the call.
++|.else
++|  br r14
++|.endif
++|.endmacro
++|
+ |// Assumes DISPATCH is relative to GL.
++#if LJ_ABI_XPLINK
++#define GG_DISP2GOT		(GG_OFS(got) - GG_OFS(dispatch))
++#define DISPATCH_GOT(name)	(GG_DISP2GOT + (int)sizeof(void*)*LJ_GOT_##name)
++#endif
+ #define DISPATCH_GL(field)	(GG_DISP2G + (int)offsetof(global_State, field))
+ #define DISPATCH_J(field)	(GG_DISP2J + (int)offsetof(jit_State, field))
+ |
+@@ -389,7 +436,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  st RD, SAVE_MULTRES		// Need to fill only remainder with nil.
+   |  lgr CARG2, RA
+   |  lgr CARG1, L:RB
+-  |  brasl r14, extern lj_state_growstack	// (lua_State *L, int n)
++  |  ccall lj_state_growstack	// (lua_State *L, int n)
+   |  lg BASE, L:RB->top			// Need the (realloced) L->top in BASE.
+   |  j <3
+   |
+@@ -454,7 +501,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |2:
+   |  // RB = L, L->base = new base, L->top = top
+   |  lgr CARG1, L:RB
+-  |  brasl r14, extern lj_state_growstack	// (lua_State *L, int n)
++  |  ccall lj_state_growstack	// (lua_State *L, int n)
+   |  lg BASE, L:RB->base
+   |  lg RD, L:RB->top
+   |  lg LFUNC:RB, -16(BASE)
+@@ -571,7 +618,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  stg sp, L:RB->cframe
+   |  stg L:RB, DISPATCH_GL(cur_L)(DISPATCH)
+   |
+-  |  basr r14, CARG4			// (lua_State *L, lua_CFunction func, void *ud)
++  |  ccallr CARG4			// (lua_State *L, lua_CFunction func, void *ud)
+   |  // TValue * (new base) or NULL returned in r2 (CRET1/).
+   |  cghi CRET1, 0
+   |  je ->vm_leave_cp			// No base? Just remove C frame.
+@@ -672,7 +719,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  lgr CARG3, RC
+   |  lgr L:RB, L:CARG1
+   |  stg PC, SAVE_PC
+-  |  brasl r14, extern lj_meta_tget	// (lua_State *L, TValue *o, TValue *k)
++  |  ccall lj_meta_tget	// (lua_State *L, TValue *o, TValue *k)
+   |  // TValue * (finished) or NULL (metamethod) returned in r2 (CRET1).
+   |  lg BASE, L:RB->base
+   |  ltgr RC, CRET1
+@@ -698,7 +745,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |->vmeta_tgetr:
+   |  lgr CARG1, TAB:RB
+   |  lgfr CARG2, RC
+-  |  brasl r14, extern lj_tab_getinth		// (GCtab *t, int32_t key)
++  |  ccall lj_tab_getinth		// (GCtab *t, int32_t key)
+   |  // cTValue * or NULL returned in r2 (CRET1).
+   |  llgc RA, PC_RA
+   |  ltgr RC, CRET1
+@@ -742,7 +789,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  lgr CARG3, RC
+   |  lgr L:RB, L:CARG1
+   |  stg PC, SAVE_PC
+-  |  brasl r14, extern lj_meta_tset	// (lua_State *L, TValue *o, TValue *k)
++  |  ccall lj_meta_tset	// (lua_State *L, TValue *o, TValue *k)
+   |  // TValue * (finished) or NULL (metamethod) returned in r2 (CRET1).
+   |  lg BASE, L:RB->base
+   |  ltgr RC, CRET1
+@@ -777,7 +824,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  stg BASE, L:CARG1->base
+   |  lgfr CARG3, RC
+   |  stg PC, SAVE_PC
+-  |  brasl r14, extern lj_tab_setinth  // (lua_State *L, GCtab *t, int32_t key)
++  |  ccall lj_tab_setinth  // (lua_State *L, GCtab *t, int32_t key)
+   |  // TValue * returned in r2 (CRET1).
+   |  lgr RC, CRET1
+   |  llgc RA, PC_RA
+@@ -797,7 +844,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  lgr CARG1, L:RB
+   |  llgc CARG4, PC_OP
+   |  stg PC, SAVE_PC
+-  |  brasl r14, extern lj_meta_comp	// (lua_State *L, TValue *o1, *o2, int op)
++  |  ccall lj_meta_comp	// (lua_State *L, TValue *o1, *o2, int op)
+   |  // 0/1 or TValue * (metamethod) returned in r2 (CRET1).
+   |3:
+   |  lgr RC, CRET1
+@@ -839,7 +886,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  lgr CARG3, RD
+   |  lgr CARG1, L:RB
+   |  stg PC, SAVE_PC
+-  |  brasl r14, extern lj_meta_equal	// (lua_State *L, GCobj *o1, *o2, int ne)
++  |  ccall lj_meta_equal	// (lua_State *L, GCobj *o1, *o2, int ne)
+   |  // 0/1 or TValue * (metamethod) returned in r2 (CRET1).
+   |  j <3
+   |
+@@ -851,7 +898,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  lgr CARG1, L:RB
+   |  llgf CARG2, -4(PC)
+   |  stg PC, SAVE_PC
+-  |  brasl r14, extern lj_meta_equal_cd	// (lua_State *L, BCIns ins)
++  |  ccall lj_meta_equal_cd	// (lua_State *L, BCIns ins)
+   |  // 0/1 or TValue * (metamethod) returned in r2 (CRET1).
+   |  j <3
+   |.endif
+@@ -863,7 +910,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  llgfr CARG3, RD			// Caveat: CARG3 == RA.
+   |  lgr L:CARG1, L:RB
+   |  stg PC, SAVE_PC
+-  |  brasl r14, extern lj_meta_istype  // (lua_State *L, BCReg ra, BCReg tp)
++  |  ccall lj_meta_istype  // (lua_State *L, BCReg ra, BCReg tp)
+   |  lg BASE, L:RB->base
+   |  j <6
+   |
+@@ -917,7 +964,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  stg BASE, L:CARG1->base
+   |  lgr L:RB, L:CARG1
+   |  stg PC, SAVE_PC
+-  |  brasl r14, extern lj_meta_arith // (lua_State *L, TValue *ra,*rb,*rc, BCReg op)
++  |  ccall lj_meta_arith // (lua_State *L, TValue *ra,*rb,*rc, BCReg op)
+   |  // NULL (finished) or TValue * (metamethod) returned in r2 (CRET1).
+   |  lg BASE, L:RB->base
+   |  cghi CRET1, 0
+@@ -942,7 +989,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  la CARG2, 0(RD, BASE)
+   |  lgr L:CARG1, L:RB
+   |  stg PC, SAVE_PC
+-  |  brasl r14, extern lj_meta_len	// (lua_State *L, TValue *o)
++  |  ccall lj_meta_len	// (lua_State *L, TValue *o)
+   |  // NULL (retry) or TValue * (metamethod) returned in r2 (CRET1).
+   |  lgr RC, CRET1
+   |  lg BASE, L:RB->base
+@@ -971,7 +1018,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  lg L:CARG1, SAVE_L
+   |  stg BASE, L:CARG1->base
+   |  stg PC, SAVE_PC
+-  |  brasl r14, extern lj_meta_bitop	// (lua_State *L, TValue *ra,*rb,*rc, BCReg op)
++  |  ccall lj_meta_bitop	// (lua_State *L, TValue *ra,*rb,*rc, BCReg op)
+   |  j ->cont_nop
+   |
+   |//-- Call metamethod ----------------------------------------------------
+@@ -988,7 +1035,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  sllg RD, RD, 3
+   |  lay CARG3, -8(RA, RD)		// Caveat: CARG3 == RA.
+   |  stg PC, SAVE_PC
+-  |  brasl r14, extern lj_meta_call	// (lua_State *L, TValue *func, TValue *top)
++  |  ccall lj_meta_call	// (lua_State *L, TValue *func, TValue *top)
+   |  lgr RA, RB
+   |  lg L:RB, SAVE_L
+   |  lg BASE, L:RB->base
+@@ -1010,7 +1057,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  lgr CARG2, RA
+   |  lgr CARG1, RB
+   |  stg PC, SAVE_PC
+-  |  brasl r14, extern lj_meta_for	// (lua_State *L, TValue *base)
++  |  ccall lj_meta_for	// (lua_State *L, TValue *base)
+   |  lg BASE, L:RB->base
+   |  llgc OP, PC_OP
+   |  llgc RA, PC_RA
+@@ -1179,7 +1226,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  checktab TAB:CARG2, ->fff_fallback
+   |  la CARG3, 8(BASE)
+   |  lg CARG1, SAVE_L
+-  |  brasl r14, extern lj_tab_get	// (lua_State *L, GCtab *t, cTValue *key)
++  |  ccall lj_tab_get	// (lua_State *L, GCtab *t, cTValue *key)
+   |  // cTValue * returned in r2 (CRET1).
+   |  // Copy table slot.
+   |  lg RB, 0(CRET1)
+@@ -1218,7 +1265,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  stg PC, SAVE_PC			// Redundant (but a defined value).
+   |  lgr CARG2, BASE			// Otherwise: CARG2 == BASE
+   |  lgr L:CARG1, L:RB
+-  |  brasl r14, extern lj_strfmt_number	// (lua_State *L, cTValue *o)
++  |  ccall lj_strfmt_number	// (lua_State *L, cTValue *o)
+   |  // GCstr returned in r2 (CRET1).
+   |  lg BASE, L:RB->base
+   |  settp STR:RB, CRET1, LJ_TSTR
+@@ -1235,7 +1282,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  lgr RB, BASE                       // Save BASE.
+   |  la CARG2, 8(BASE)
+   |  lay CARG3, -16(BASE)
+-  |  brasl r14, extern lj_tab_next      // (GCtab *t, cTValue *key, TValue *o)
++  |  ccall lj_tab_next      // (GCtab *t, cTValue *key, TValue *o)
+   |  // 1=found, 0=end, -1=error returned in r2 (CRET1).
+   |  lgr BASE, RB                       // Restore BASE.
+   |  ltr RD, CRET1;  jh ->fff_res2      // Found key/value.
+@@ -1294,7 +1341,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  lt TMPR0, TAB:RB->hmask; je ->fff_res0
+   |  lgr CARG1, TAB:RB
+   |  lgfr CARG2, RA
+-  |  brasl r14, extern lj_tab_getinth	// (GCtab *t, int32_t key)
++  |  ccall lj_tab_getinth	// (GCtab *t, int32_t key)
+   |  // cTValue * or NULL returned in r2 (CRET1).
+   |  ltgr RD, CRET1
+   |  jne <1
+@@ -1494,7 +1541,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |.else
+   |  lgr CARG2, L:PC
+   |  lgr CARG1, L:RB
+-  |  brasl r14, extern lj_ffh_coroutine_wrap_err  // (lua_State *L, lua_State *co)
++  |  ccall lj_ffh_coroutine_wrap_err  // (lua_State *L, lua_State *co)
+   |  // Error function does not return.
+   |.endif
+   |
+@@ -1503,7 +1550,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  stg KBASE, L:RA->top		// Undo coroutine stack clearing.
+   |  lgr CARG2, PC
+   |  lgr CARG1, L:RB
+-  |  brasl r14, extern lj_state_growstack	// (lua_State *L, int n)
++  |  ccall lj_state_growstack	// (lua_State *L, int n)
+   |  lg L:PC, SAVE_TMP
+   |  lg BASE, L:RB->base
+   |  j <4				// Retry the stack move.
+@@ -1606,18 +1653,18 @@ static void build_subroutines(BuildCtx *ctx)
+   |  lg TMPR0, 0(BASE)
+   |  ld FARG1, 0(BASE)
+   |  checknumtp TMPR0, ->fff_fallback
+-  |  brasl r14, extern log
++  |  ccall log
+   |  j ->fff_resf0
+   |
+   |.macro math_extern, func
+   |  .ffunc_n math_ .. func
+-  |  brasl r14, extern func
++  |  ccall func
+   |  j ->fff_resf0
+   |.endmacro
+   |
+   |.macro math_extern2, func
+   |  .ffunc_nn math_ .. func
+-  |  brasl r14, extern func
++  |  ccall func
+   |  j ->fff_resf0
+   |.endmacro
+   |
+@@ -1643,12 +1690,12 @@ static void build_subroutines(BuildCtx *ctx)
+   |  checknumtp TMPR0, ->fff_fallback
+   |  checkinttp CARG1, ->fff_fallback
+   |  lgfr CARG1, CARG1
+-  |  brasl r14, extern ldexp	// (double, int)
++  |  ccall_f ldexp	// (double, int)
+   |  j ->fff_resf0
+   |
+   |.ffunc_n math_frexp
+   |  la CARG1, SAVE_TMP
+-  |  brasl r14, extern frexp
++  |  ccall_f frexp
+   |  llgf RB, SAVE_TMP
+   |  lg PC, -8(BASE)
+   |  stdy f0, -16(BASE)
+@@ -1659,7 +1706,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |
+   |.ffunc_n math_modf
+   |  lay CARG1, -16(BASE)
+-  |  brasl r14, extern modf	// (double, double*)
++  |  ccall_f modf	// (double, double*)
+   |  lg PC, -8(BASE)
+   |  stdy f0, -8(BASE)
+   |  lghi RD, 1+2
+@@ -1737,7 +1784,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  lgr CARG2, RD
+   |  lgr CARG1, L:RB
+   |  stg PC, SAVE_PC
+-  |  brasl r14, extern lj_str_new	// (lua_State *L, char *str, size_t l)
++  |  ccall lj_str_new	// (lua_State *L, char *str, size_t l)
+   |->fff_resstr:
+   |  // GCstr * returned in r2 (CRET1).
+   |  lgr STR:RD, CRET1
+@@ -1811,9 +1858,9 @@ static void build_subroutines(BuildCtx *ctx)
+   |   stg L:RB, SBUF:CARG1->L
+   |   stg RC, SBUF:CARG1->w
+   |  stg PC, SAVE_PC
+-  |  brasl r14, extern lj_buf_putstr_ .. name
++  |  ccall lj_buf_putstr_ .. name
+   |  // lgr CARG1, CRET1 (nop, CARG1==CRET1)
+-  |  brasl r14, extern lj_buf_tostr
++  |  ccall lj_buf_tostr
+   |  j ->fff_resstr
+   |.endmacro
+   |
+@@ -1945,7 +1992,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  jh >5				// Need to grow stack.
+   |  lgr CARG1, L:RB
+   |  lg TMPR1, CFUNC:RD->f
+-  |  basr r14, TMPR1			// (lua_State *L)
++  |  ccallr TMPR1			// (lua_State *L)
+   |  lg BASE, L:RB->base
+   |  // Either throws an error, or recovers and returns -1, 0 or nresults+1.
+   |  lgr RD, CRET1
+@@ -1980,7 +2027,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |5:  // Grow stack for fallback handler.
+   |  lghi CARG2, LUA_MINSTACK
+   |  lgr CARG1, L:RB
+-  |  brasl r14, extern lj_state_growstack	// (lua_State *L, int n)
++  |  ccall lj_state_growstack	// (lua_State *L, int n)
+   |  lg BASE, L:RB->base
+   |  lghi RD, 0				// Simulate a return 0.
+   |  j <1				// Dumb retry (goes through ff first).
+@@ -1995,7 +2042,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  lay RD, -8(RD, BASE)
+   |  lgr CARG1, L:RB
+   |  stg RD, L:RB->top
+-  |  brasl r14, extern lj_gc_step	// (lua_State *L)
++  |  ccall lj_gc_step	// (lua_State *L)
+   |  lg BASE, L:RB->base
+   |  lg RD, L:RB->top
+   |  sgr RD, BASE
+@@ -2037,7 +2084,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  lgr CARG2, PC
+   |  lgr CARG1, L:RB
+   |  // SAVE_PC must hold the _previous_ PC. The callee updates it with PC.
+-  |  brasl r14, extern lj_dispatch_ins	// (lua_State *L, const BCIns *pc)
++  |  ccall lj_dispatch_ins	// (lua_State *L, const BCIns *pc)
+   |3:
+   |  lg BASE, L:RB->base
+   |4:
+@@ -2076,7 +2123,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  stg RD, L:RB->top
+   |  lgr CARG2, PC
+   |  lgr CARG1, L:RB
+-  |  brasl r14, extern lj_dispatch_call	// (lua_State *L, const BCIns *pc)
++  |  ccall lj_dispatch_call	// (lua_State *L, const BCIns *pc)
+   |  // ASMFunction returned in r2 (CRET1).
+   |  lghi TMPR0, 0
+   |  stg TMPR0, SAVE_PC			// Invalidate for subsequent line hook.
+@@ -2144,12 +2191,12 @@ static void build_subroutines(BuildCtx *ctx)
+   |  cdfbr f2, r1
+   |  cdbr f2, f0
+   |  locgr r2, r0, 8
+-  |  br r14
++  |  ret_c
+   |
+   |// int64_t lj_vm_num2i64(double x)
+   |->vm_num2i64:
+   |  cgdbr r2, 5, f0
+-  |  br r14
++  |  ret_c
+   |
+   |// uint64_t lj_vm_num2u64(double x)
+   |->vm_num2u64:
+@@ -2160,7 +2207,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  agr r0, r2        // Add (1 << 63) + 1
+   |  clgfi r0, 2       // Overflow: 0 or 1
+   |  locgr r2, r1, 4
+-  |  br r14
++  |  ret_c
+   |
+   |// int32_t lj_vm_tobit(double x)
+   |->vm_tobit:
+@@ -2168,8 +2215,132 @@ static void build_subroutines(BuildCtx *ctx)
+   |  adbr f0, f2
+   |  lgdr r2, f0
+   |  lgfr r2, r2
++  |  ret_c
++  |
++  |//-----------------------------------------------------------------------
++  |//-- z/OS XPLINK64 glue --------------------------------------------------
++  |//-----------------------------------------------------------------------
++  |
++  |.if ZOS
++  |// XPLINK64: args in r1-r3, then in the caller's argument area at
++  |// r4+2048+128+8*n. FP args in f0/f2/f4/f6 (each also uses a GPR slot).
++  |// Result in r3 (or f0). r4 = stack pointer - 2048. r5 = callee
++  |// environment, r6 = entry point, r7 = return address (return to r7+2).
++  |// Preserved: r4, r8-r15, f8-f15.
++  |
++  |// Call a C function. r1 = function descriptor (env, entry),
++  |// args in CARG1-CARG5, r14 = return address. Result in CRET1/f0.
++  |// The XPLINK frame goes below sp; nothing below sp is in use here.
++  |->vm_xpcall:
++  |  stg r14, -8(sp)
++  |  stg r7, -16(sp)
++  |  stg r6, -24(sp)
++  |  lay r7, -2304(sp)			// XPLINK sp (biased), with 256 bytes
++  |  nill r7, 0xffe0			// for the arg area, 32-byte aligned.
++  |  stg CARG4, 2200(r7)			// 4th arg slot.
++  |  stg CARG5, 2208(r7)			// 5th arg slot.
++  |  lg r5, 0(r1)			// Environment.
++  |  lg r6, 8(r1)			// Entry point.
++  |  lgr r1, CARG1
++  |  lgr r2, CARG2
++  |  lgr r3, CARG3
++  |  lgr r4, r7
++  |  basr r7, r6
++  |  bcr r0, r0			// NOP (0x0700), XPLINK returns to r7+2.
++  |  lgr CRET1, r3
++  |  lg r6, -24(sp)
++  |  lg r7, -16(sp)
++  |  lg r14, -8(sp)
+   |  br r14
+   |
++  |// Same, but the first argument is a double in f0 and the next
++  |// integer/pointer argument is in CARG1 (r2). XPLINK also passes it in r2.
++  |->vm_xpcall_f:
++  |  stg r14, -8(sp)
++  |  stg r7, -16(sp)
++  |  stg r6, -24(sp)
++  |  lay r7, -2304(sp)
++  |  nill r7, 0xffe0
++  |  lg r5, 0(r1)
++  |  lg r6, 8(r1)
++  |  lgr r4, r7
++  |  basr r7, r6
++  |  bcr r0, r0
++  |  lgr CRET1, r3
++  |  lg r6, -24(sp)
++  |  lg r7, -16(sp)
++  |  lg r14, -8(sp)
++  |  br r14
++  |
++  |// Entry points called from C (exported as lj_vm_*, see buildvm_asm.c).
++  |// Save the XPLINK callee-saved registers in a new DSA, set up an ELF-like
++  |// caller frame (160 bytes, used by saveregs) directly below the DSA and
++  |// call the interpreter entry. Errors unwind to the cframe set up by the
++  |// interpreter entry, which then returns here with sp intact.
++  |.define XP_DSA, 192
++  |.macro xp_entry, target
++  |  stmg r4, r15, (2048-XP_DSA)(r4)	// r4-r15 at DSA+2048+0.
++  |  lay r4, -XP_DSA(r4)
++  |  std f8, 2176(r4)			// f8-f15 at DSA+2048+128.
++  |  std f9, 2184(r4)
++  |  std f10, 2192(r4)
++  |  std f11, 2200(r4)
++  |  std f12, 2208(r4)
++  |  std f13, 2216(r4)
++  |  std f14, 2224(r4)
++  |  std f15, 2232(r4)
++  |  lg CARG4, (2048+XP_DSA+152)(r4)	// 4th arg from the caller's arg area.
++  |  lay sp, (2048-160)(r4)
++  |  lgr r0, r3
++  |  lgr CARG2, r2
++  |  lgr CARG1, r1
++  |  lgr CARG3, r0			// CARG3 is r4.
++  |  brasl r14, target
++  |  lay r4, -(2048-160)(sp)
++  |  lgr r3, CRET1
++  |  ld f8, 2176(r4)
++  |  ld f9, 2184(r4)
++  |  ld f10, 2192(r4)
++  |  ld f11, 2200(r4)
++  |  ld f12, 2208(r4)
++  |  ld f13, 2216(r4)
++  |  ld f14, 2224(r4)
++  |  ld f15, 2232(r4)
++  |  lmg r7, r15, 2072(r4)
++  |  lay r4, XP_DSA(r4)
++  |  b 2(r7)
++  |.endmacro
++  |
++  |->xp_vm_call:
++  |  xp_entry ->vm_call
++  |->xp_vm_pcall:
++  |  xp_entry ->vm_pcall
++  |->xp_vm_cpcall:
++  |  xp_entry ->vm_cpcall
++  |->xp_vm_resume:
++  |  xp_entry ->vm_resume
++  |
++  |// No return: these reset sp to the given cframe.
++  |->xp_vm_unwind_c:			// (void *cframe, int errcode)
++  |  lgr CARG2, r2
++  |  lgr CARG1, r1
++  |  j ->vm_unwind_c
++  |->xp_vm_unwind_ff:			// (void *cframe)
++  |  lgr CARG1, r1
++  |  j ->vm_unwind_ff
++  |
++  |// Numeric conversions (XPLINK, called from C).
++  |->xp_vm_num2int_check:
++  |  j ->vm_num2int_check
++  |->xp_vm_num2i64:
++  |  j ->vm_num2i64
++  |->xp_vm_num2u64:
++  |  j ->vm_num2u64
++  |->xp_vm_tobit:
++  |  j ->vm_tobit
++  |// lj_vm_asm_begin is emitted by buildvm (hlasm mode).
++  |.endif
++  |
+   |//-----------------------------------------------------------------------
+   |//-- Assertions ---------------------------------------------------------
+   |//-----------------------------------------------------------------------
+@@ -2637,7 +2808,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+     |3:
+ #endif
+     |->BC_LEN_Z:
+-    |  brasl r14, extern lj_tab_len	// (GCtab *t)
++    |  ccall lj_tab_len	// (GCtab *t)
+     |  // Length of table returned in r2 (CRET1).
+     |  lgr RD, CRET1
+     |  llgc RA, PC_RA
+@@ -2803,7 +2974,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+     |  checknumtp TMPR0, ->vmeta_arith_vvo
+     |  lg TMPR0, 0(RC, BASE)
+     |  checknumtp TMPR0, ->vmeta_arith_vvo
+-    |  brasl r14, extern pow	// double pow(double x, double y), result in f0.
++    |  ccall pow	// double pow(double x, double y), result in f0.
+     |  llgc RA, PC_RA
+     |  sllg RA, RA, 3
+     |  std f0, 0(RA, BASE)
+@@ -2821,7 +2992,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+     |->BC_CAT_Z:
+     |  lgr L:RB, L:CARG1
+     |  stg PC, SAVE_PC
+-    |  brasl r14, extern lj_meta_cat		// (lua_State *L, TValue *top, int left)
++    |  ccall lj_meta_cat		// (lua_State *L, TValue *top, int left)
+     |  // NULL (finished) or TValue * (metamethod) returned in r2 (CRET1).
+     |  lg BASE, L:RB->base
+     |  ltgr RC, CRET1
+@@ -2995,7 +3166,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+     |  // Crossed a write barrier. Move the barrier forward.
+     |  lgr CARG2, RB
+     |  lay GL:CARG1, GG_DISP2G(DISPATCH)
+-    |  brasl r14, extern lj_gc_barrieruv	// (global_State *g, TValue *tv)
++    |  ccall lj_gc_barrieruv	// (global_State *g, TValue *tv)
+     |  j <1
+     break;
+ #undef TV2MARKOFS
+@@ -3023,7 +3194,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+     |  // Crossed a write barrier. Move the barrier forward.
+     |  lgr CARG2, RD
+     |  lay GL:CARG1, GG_DISP2G(DISPATCH)
+-    |  brasl r14, extern lj_gc_barrieruv	// (global_State *g, TValue *tv)
++    |  ccall lj_gc_barrieruv	// (global_State *g, TValue *tv)
+     |  j <1
+     break;
+   case BC_USETN:
+@@ -3061,7 +3232,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+     |  sllg RA, RA, 3
+     |  la CARG2, 0(RA, BASE)
+     |  lgr L:CARG1, L:RB
+-    |  brasl r14, extern lj_func_closeuv	// (lua_State *L, TValue *level)
++    |  ccall lj_func_closeuv	// (lua_State *L, TValue *level)
+     |  lg BASE, L:RB->base
+     |1:
+     |  ins_next
+@@ -3078,7 +3249,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+     |  lgr CARG1, L:RB
+     |  stg PC, SAVE_PC
+     |  // (lua_State *L, GCproto *pt, GCfuncL *parent)
+-    |  brasl r14, extern lj_func_newL_gc
++    |  ccall lj_func_newL_gc
+     |  // GCfuncL * returned in r2 (CRET1).
+     |  lg BASE, L:RB->base
+     |  llgc RA, PC_RA
+@@ -3104,7 +3275,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+     |2:
+     |  lgr L:CARG1, L:RB
+     |  llgfr CARG2, RD
+-    |  brasl r14, extern lj_tab_new  // (lua_State *L, uint32_t asize, uint32_t hbits)
++    |  ccall lj_tab_new  // (lua_State *L, uint32_t asize, uint32_t hbits)
+     |  // Table * returned in r2 (CRET1).
+     |  lg BASE, L:RB->base
+     |  llgc RA, PC_RA
+@@ -3117,7 +3288,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+     |  j <2
+     |5:
+     |  lgr L:CARG1, L:RB
+-    |  brasl r14, extern lj_gc_step_fixtop	// (lua_State *L)
++    |  ccall lj_gc_step_fixtop	// (lua_State *L)
+     |  llgh RD, PC_RD
+     |  j <1
+     break;
+@@ -3133,7 +3304,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+     |  sllg RD, RD, 3
+     |  lg TAB:CARG2, 0(RD, KBASE)
+     |  lgr L:CARG1, L:RB
+-    |  brasl r14, extern lj_tab_dup		// (lua_State *L, Table *kt)
++    |  ccall lj_tab_dup		// (lua_State *L, Table *kt)
+     |  // Table * returned in r2 (CRET1).
+     |  lg BASE, L:RB->base
+     |  llgc RA, PC_RA
+@@ -3143,7 +3314,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+     |  ins_next
+     |3:
+     |  lgr L:CARG1, L:RB
+-    |  brasl r14, extern lj_gc_step_fixtop	// (lua_State *L)
++    |  ccall lj_gc_step_fixtop	// (lua_State *L)
+     |  llgh RD, PC_RD				// Need to reload RD.
+     |  lghi TMPR0, -1
+     |  xgr RD, TMPR0				// not RD
+@@ -3399,7 +3570,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+     |  la CARG3, SAVE_TMP
+     |  lgr CARG2, TAB:RB
+     |  stg PC, SAVE_PC
+-    |  brasl r14, extern lj_tab_newkey	// (lua_State *L, GCtab *t, TValue *k)
++    |  ccall lj_tab_newkey	// (lua_State *L, GCtab *t, TValue *k)
+     |  // Handles write barrier for the new key. TValue * returned in r2 (CRET1).
+     |  lgr TMPR1, CRET1
+     |  lg L:CRET1, SAVE_L
+@@ -3508,7 +3679,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+     |  lgfr CARG3, RD
+     |  lgr L:RB, L:CARG1
+     |  stg PC, SAVE_PC
+-    |  brasl r14, extern lj_tab_reasize	// (lua_State *L, GCtab *t, int nasize)
++    |  ccall lj_tab_reasize	// (lua_State *L, GCtab *t, int nasize)
+     |  lg BASE, L:RB->base
+     |  llgc RA, PC_RA			// Restore RA.
+     |  llgh RD, PC_RD			// Restore RD.
+@@ -3762,7 +3933,7 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+     |  llgf CARG2, SAVE_MULTRES
+     |  aghi CARG2, -1
+     |  lgr CARG1, L:RB
+-    |  brasl r14, extern lj_state_growstack	// (lua_State *L, int n)
++    |  ccall lj_state_growstack	// (lua_State *L, int n)
+     |  lg BASE, L:RB->base
+     |  lgf TMPR1, SAVE_TMP_HI
+     |  lg RA, L:RB->top
+@@ -4173,11 +4344,11 @@ static void build_ins(BuildCtx *ctx, BCOp op, int defop)
+     |  jh ->vm_growstack_c		// Need to grow stack.
+     |  set_vmstate C
+     if (op == BC_FUNCC) {
+-      |  basr r14, KBASE		// (lua_State *L)
++      |  ccallr KBASE		// (lua_State *L)
+     } else {
+       |  // (lua_State *L, lua_CFunction f)
+       |  lg TMPR1, (DISPATCH_GL(wrapf))(DISPATCH)
+-      |  basr r14, TMPR1
++      |  ccallr TMPR1
+     }
+     |  // nresults returned in r2 (CRET1).
+     |  lgr RD, CRET1
+-- 
+2.54.0 (Apple Git-157)
+
