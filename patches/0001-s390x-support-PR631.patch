@@ -2674,7 +2674,7 @@ index 00000000..dfd395d9
 +#endif
 diff --git a/src/vm_s390x.dasc b/src/vm_s390x.dasc
 new file mode 100644
-index 00000000..62bbfc32
+index 00000000..9ece0b0e
 --- /dev/null
 +++ b/src/vm_s390x.dasc
 @@ -0,0 +1,4362 @@
@@ -5524,7 +5524,7 @@ index 00000000..62bbfc32
 +    |  lg TMPR0, 0(RC, BASE)
 +    |  checkint TMPR0, ->vmeta_bnot
 +    |  xilf TMPR0, -1
-+    |  stg CARG1, 0(RA, BASE)
++    |  stg TMPR0, 0(RA, BASE)
 +    |  ins_next
 +    break;
 +

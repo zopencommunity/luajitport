@@ -608,7 +608,7 @@ index fd4e7116..014f9542 100644
  {
 diff --git a/src/lj_asm_s390x.h b/src/lj_asm_s390x.h
 new file mode 100644
-index 00000000..7ca041d1
+index 00000000..6cf75a0a
 --- /dev/null
 +++ b/src/lj_asm_s390x.h
 @@ -0,0 +1,1928 @@
@@ -1816,7 +1816,7 @@ index 00000000..7ca041d1
 +	emit_rsy(as, S390I_SLLK, dest, dest, 0, 1);  /* hi << 1 */
 +	emit_rsy(as, S390I_SRLG, dest, tkey, 0, 32);
 +	emit_rre(as, S390I_LGDR, tkey, key);
-+      } else {
++      } else {  /* hashgcref() hashes TValue.gcr, which has the tag. */
 +	emit_rsy(as, S390I_SRLG, dest, tkey, 0, 32);
 +	emit_ril(as, S390I_OIHF, tkey, (int32_t)(irt_toitype(kt) << 15));
 +	emit_rre(as, S390I_LGR, tkey, key);
@@ -2635,10 +2635,10 @@ index 8e9ce2d0..33c1005f 100644
  #define GOTENUM(name) LJ_GOT_##name,
 diff --git a/src/lj_emit_s390x.h b/src/lj_emit_s390x.h
 new file mode 100644
-index 00000000..42b6bce0
+index 00000000..d84e068a
 --- /dev/null
 +++ b/src/lj_emit_s390x.h
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,275 @@
 +/*
 +** s390x instruction emitter.
 +** Copyright (C) 2005-2026 Mike Pall. See Copyright Notice in luajit.h
@@ -2888,7 +2888,8 @@ index 00000000..42b6bce0
 +  if (r >= RID_MAX_GPR)
 +    emit_lso(as, irt_isnum(ir->t) ? S390I_LDY : S390I_LEY, r, base, ofs);
 +  else
-+    emit_lso(as, irt_is64(ir->t) ? S390I_LG : S390I_LGF, r, base, ofs);
++    emit_lso(as, irt_is64(ir->t) ? S390I_LG :
++		 irt_isu32(ir->t) ? S390I_LLGF : S390I_LGF, r, base, ofs);
 +}
 +
 +/* Generic store of register with base and (small) offset address. */
@@ -3564,7 +3565,7 @@ index e659e100..09645f9a 100644
  #else
  #define LUA_API		extern
 diff --git a/src/vm_s390x.dasc b/src/vm_s390x.dasc
-index 4ae164c6..5f314cb7 100644
+index 0e5e71a5..9a413bf9 100644
 --- a/src/vm_s390x.dasc
 +++ b/src/vm_s390x.dasc
 @@ -214,10 +214,10 @@
