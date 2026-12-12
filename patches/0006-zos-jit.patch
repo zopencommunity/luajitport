@@ -52,7 +52,7 @@ index 2e97ed6a..49ea2d7c 100644
  	  $(UNINSTALL) $(INSTALL_JITLIB)/$$file; \
  	  done
 diff --git a/dynasm/dasm_s390x.h b/dynasm/dasm_s390x.h
-index a35a02ac..6480d56a 100644
+index 9f1c6755..353a0d94 100644
 --- a/dynasm/dasm_s390x.h
 +++ b/dynasm/dasm_s390x.h
 @@ -242,6 +242,7 @@ void dasm_put(Dst_DECL, int start, ...)
@@ -608,7 +608,7 @@ index fd4e7116..014f9542 100644
  {
 diff --git a/src/lj_asm_s390x.h b/src/lj_asm_s390x.h
 new file mode 100644
-index 00000000..9f05e028
+index 00000000..7ca041d1
 --- /dev/null
 +++ b/src/lj_asm_s390x.h
 @@ -0,0 +1,1928 @@
@@ -1288,7 +1288,7 @@ index 00000000..9f05e028
 +      emit_lso(as, irt_isfloat(ir->t) ? S390I_STEY : S390I_STDY,
 +	       src, RID_SP, ofs);
 +    } else if (irref_isk(ref)) {
-+      int64_t k = irt_is64(ir->t) ? (int64_t)ir_k64(ir)->u64 :
++      int64_t k = irt_is64(ir->t) ? (int64_t)get_k64val(as, ref) :
 +		  irt_isu32(ir->t) ? (int64_t)(uint32_t)ir->i :
 +		  (int64_t)ir->i;
 +      emit_lso(as, S390I_STG, ra_allock(as, (intptr_t)k, allow), RID_SP, ofs);

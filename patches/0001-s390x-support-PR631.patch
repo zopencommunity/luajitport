@@ -1,6 +1,6 @@
 diff --git a/dynasm/dasm_s390x.h b/dynasm/dasm_s390x.h
 new file mode 100644
-index 00000000..a35a02ac
+index 00000000..9f1c6755
 --- /dev/null
 +++ b/dynasm/dasm_s390x.h
 @@ -0,0 +1,546 @@
@@ -305,7 +305,7 @@ index 00000000..a35a02ac
 +      break;
 +    case DASM_LEN4HR:
 +    case DASM_LEN4LR:
-+      CK(n >= 1 && n <= 128, RANGE_I);
++      CK(n >= 1 && n <= 16, RANGE_I);
 +      b[pos++] = n;
 +      break;
 +    }
@@ -552,7 +552,7 @@ index 00000000..a35a02ac
 +#endif
 diff --git a/dynasm/dasm_s390x.lua b/dynasm/dasm_s390x.lua
 new file mode 100644
-index 00000000..ce157744
+index 00000000..ce5fd25f
 --- /dev/null
 +++ b/dynasm/dasm_s390x.lua
 @@ -0,0 +1,1646 @@
@@ -991,7 +991,7 @@ index 00000000..ce157744
 +  local lact = nil
 +  if lval then
 +    if lval < 1 or lval > 256 then
-+      werror("length out of range: ", dval)
++      werror("length out of range: "..lval)
 +    end
 +    lval = lval - 1
 +  else
@@ -1023,8 +1023,8 @@ index 00000000..ce157744
 +  local lval = tonumber(l)
 +  local lact = nil
 +  if lval then
-+    if lval < 1 or lval > 128 then
-+      werror("length out of range: ", dval)
++    if lval < 1 or lval > 16 then
++      werror("length out of range: "..lval)
 +    end
 +    lval = lval - 1
 +  else
