@@ -1,0 +1,804 @@
+From a700d4bddb49768b3f36a8112a041384eb06ddf3 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Mike=20Gro=C3=9Fmann?= <mgrossmann@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:57:41 +0100
+Subject: [PATCH] z/OS: FFI support for XPLINK64
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+C calls use the XPLINK64 argument slots: slots 0-2 in r1-r3, the rest in
+the caller's outgoing argument area, the first four FP arguments in
+f0/f2/f4/f6, and structs with two floats or doubles and complex numbers
+element-wise in FPRs. The call itself is made from C with inline
+assembler, because C runtime functions such as printf and atof check
+the PPA1 of their caller.
+
+Callbacks are function descriptors in normal memory whose environment
+word points to the slot, so no executable memory is needed.
+
+ffi.C finds exported symbols with dlsym() and the C runtime functions in
+a built-in table (lj_clib_zos.h). dlerror() text is converted to ASCII.
+
+Signed-off-by: Mike Großmann <mgrossmann@users.noreply.github.com>
+---
+ src/lj_ccall.c     | 270 +++++++++++++++++++++++++++++++++++++++++++++
+ src/lj_ccall.h     |  26 +++++
+ src/lj_ccallback.c |  69 +++++++++++-
+ src/lj_clib.c      |  29 +++++
+ src/lj_clib_zos.h  |  87 +++++++++++++++
+ src/lj_mcode.c     |   3 +-
+ src/vm_s390x.dasc  |  89 ++++++++++++++-
+ 7 files changed, 567 insertions(+), 6 deletions(-)
+ create mode 100644 src/lj_clib_zos.h
+
+diff --git a/src/lj_ccall.c b/src/lj_ccall.c
+index 5e5dd5cb..67f1775a 100644
+--- a/src/lj_ccall.c
++++ b/src/lj_ccall.c
+@@ -577,6 +577,22 @@
+     goto done; \
+   }
+ 
++#elif LJ_TARGET_S390X && LJ_ABI_XPLINK
++/* -- z/OS XPLINK64 calling conventions ----------------------------------- */
++
++/* Arguments are set up by ccall_set_args below. Results: see lj_ccall.h. */
++
++#define CCALL_HANDLE_STRUCTRET2 \
++  if (!ccall_xp_fpcopy(cts, ctr, dp, cc)) \
++    memcpy(dp, &cc->gpr[0], ctr->size);  /* Aggregate in r1-r3. */
++
++#define CCALL_HANDLE_COMPLEXRET2 \
++  ccall_xp_fpcopy(cts, ctr, dp, cc);  /* Elements in f0 and f2. */
++
++#define CCALL_HANDLE_RET \
++  if (!(ctype_isfp(ctr->info) || ctype_isvector(ctr->info))) \
++    sp += 2*CTSIZE_PTR;  /* Scalar results are in r3. */
++
+ #elif LJ_TARGET_S390X
+ /* -- POSIX/s390x calling conventions --------------------------------------- */
+ 
+@@ -968,6 +984,254 @@ static void ccall_copy_struct(CCallState *cc, CType *ctr, void *dp, void *sp,
+ #define ccall_struct_align(cts, ct)	((ct)->info & CTF_ALIGN)
+ #endif
+ 
++/* -- z/OS XPLINK64 argument setup ---------------------------------------- */
++
++#if LJ_ABI_XPLINK
++
++/* Count the fields of a struct with only float or only double fields, also
++** in nested structs. Returns 0 if there are other fields.
++*/
++static int ccall_xp_fpwalk(CTState *cts, CType *ct, CTSize *esz)
++{
++  int n = 0;
++  if ((ct->info & CTF_UNION)) return 0;
++  while (ct->sib) {
++    ct = ctype_get(cts, ct->sib);
++    if (ctype_isfield(ct->info)) {
++      CType *sct = ctype_rawchild(cts, ct);
++      if (ctype_isfp(sct->info) && (sct->size == 4 || sct->size == 8)) {
++	if (*esz && *esz != sct->size) return 0;
++	*esz = sct->size;
++	n++;
++      } else if (ctype_isstruct(sct->info)) {
++	int m = ccall_xp_fpwalk(cts, sct, esz);
++	if (m == 0) return 0;
++	n += m;
++      } else {
++	return 0;
++      }
++    } else if (ctype_isbitfield(ct->info) ||
++	       ctype_isxattrib(ct->info, CTA_SUBTYPE)) {
++      return 0;
++    }
++  }
++  return n;
++}
++
++/* XPLINK passes complex numbers and structs with exactly two float or two
++** double fields ("FP pairs") element-wise in FPRs and returns them in f0/f2.
++** Returns the element size or 0.
++*/
++static CTSize ccall_xp_fppair(CTState *cts, CType *ct)
++{
++  CTSize esz = 0;
++  if (ctype_iscomplex(ct->info))
++    return (ct->size == 8 || ct->size == 16) ? ct->size >> 1 : 0;
++  if (ctype_isstruct(ct->info) && ccall_xp_fpwalk(cts, ct, &esz) == 2 &&
++      ct->size == 2*esz)
++    return esz;
++  return 0;
++}
++
++/* Copy an FP pair result from f0/f2. Returns 0 if ct is no FP pair. */
++static int ccall_xp_fpcopy(CTState *cts, CType *ct, void *dp, CCallState *cc)
++{
++  CTSize esz = ccall_xp_fppair(cts, ct);
++  if (esz == 4) {
++    ((float *)dp)[0] = cc->fpr[0].f;
++    ((float *)dp)[1] = cc->fpr[1].f;
++  } else if (esz == 8) {
++    ((double *)dp)[0] = cc->fpr[0].d;
++    ((double *)dp)[1] = cc->fpr[1].d;
++  } else {
++    return 0;
++  }
++  return 1;
++}
++
++/* Never called: makes the compiler reserve an outgoing argument area for all
++** slots in the DSA of ccall_xp_call.
++*/
++#define CCALL_XP_L8	long, long, long, long, long, long, long, long
++typedef void (*CCallXPArgArea)(CCALL_XP_L8, CCALL_XP_L8, CCALL_XP_L8,
++			       CCALL_XP_L8, long, long);
++LJ_STATIC_ASSERT(CCALL_NUM_GPR + CCALL_NUM_STACK == 34);
++static volatile CCallXPArgArea ccall_xp_argarea;
++
++/* Call the C function. This is not in the assembler VM like on other
++** targets: some C runtime functions (e.g. printf, atof) check the FP mode
++** in the PPA1 of their caller, which the VM code does not have.
++*/
++static LJ_NOINLINE void ccall_xp_call(CCallState *cc)
++{
++  uint64_t *argarea;
++  MSize i, n = cc->nsp / CTSIZE_PTR;
++  if (LJ_UNLIKELY(cc->nsp == 0xff)) {  /* Never true. */
++    CCallXPArgArea f = ccall_xp_argarea;
++    f(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
++  }
++  /* Slots 3.. go to the outgoing argument area at r4+2048+128+3*8. */
++  __asm__(" la %0,2200(4)" : "=a"(argarea));
++  for (i = 0; i < n; i++)
++    argarea[i] = (uint64_t)cc->stack[i];
++  __asm__ volatile(
++    " lg 6,%[ofunc](%[cc])\n"		/* Function descriptor. */
++    " lg 5,0(6)\n"			/* Environment. */
++    " lg 6,8(6)\n"			/* Entry point. */
++    " ld 0,%[ofpr](%[cc])\n"
++    " ld 2,%[ofpr]+8(%[cc])\n"
++    " ld 4,%[ofpr]+16(%[cc])\n"
++    " ld 6,%[ofpr]+24(%[cc])\n"
++    " lmg 1,3,%[ogpr](%[cc])\n"		/* Slots 0-2. */
++    " basr 7,6\n"
++    " bcr 0,0\n"			/* NOP, XPLINK returns to r7+2. */
++    " stmg 1,3,%[ogpr](%[cc])\n"		/* Aggregates in r1-r3, scalars in r3. */
++    " std 0,%[ofpr](%[cc])\n"
++    " std 2,%[ofpr]+8(%[cc])\n"
++    :
++    : [cc] "a"(cc), [ofunc] "i"(offsetof(CCallState, func)),
++      [ofpr] "i"(offsetof(CCallState, fpr)),
++      [ogpr] "i"(offsetof(CCallState, gpr))
++    : "r0", "r1", "r2", "r3", "r5", "r6", "r7", "r14", "r15",
++      "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "memory", "cc");
++}
++
++/* Setup arguments for C call. See lj_ccall.h for the slot layout.
++** Note: may reallocate cts->tab and invalidate CType pointers.
++*/
++static int ccall_set_args(lua_State *L, CTState *cts, CType *ct,
++			  CCallState *cc)
++{
++  TValue *o, *top = L->top;
++  CTypeID fid;
++  CTInfo info = ct->info;  /* lj_ccall_ctid_vararg may invalidate ct pointer. */
++  CType *ctr;
++  uint8_t *slots = (uint8_t *)cc->gpr;
++  MSize nslot = 0, nfpr = 0, narg;
++
++  /* Clear unused regs to get some determinism in case of misdeclaration. */
++  memset(cc->gpr, 0, sizeof(cc->gpr));
++  memset(cc->fpr, 0, sizeof(cc->fpr));
++  cc->retref = 0;
++
++  /* Perform required setup for some result types. */
++  ctr = ctype_rawchild(cts, ct);
++  if (ctype_isvector(ctr->info)) {
++    goto err_nyi;
++  } else if (ctype_iscomplex(ctr->info) || ctype_isstruct(ctr->info)) {
++    /* Preallocate cdata object and anchor it after arguments. */
++    CTSize sz = ctr->size;
++    GCcdata *cd = lj_cdata_new(cts, ctype_cid(info), sz);
++    void *dp = cdataptr(cd);
++    int fpp = (int)ccall_xp_fppair(cts, ctr);
++    setcdataV(L, L->top++, cd);
++    if (ctype_iscomplex(ctr->info)) {
++      if (!fpp) goto err_nyi;
++    } else if (!fpp && sz > CCALL_NRET_GPR*CTSIZE_PTR) {
++      cc->retref = 1;  /* Hidden result pointer in the first slot (r1). */
++      cc->gpr[nslot++] = (GPRArg)dp;
++    }
++  }
++
++  /* Skip initial attributes. */
++  fid = ct->sib;
++  while (fid) {
++    CType *ctf = ctype_get(cts, fid);
++    if (!ctype_isattrib(ctf->info)) break;
++    fid = ctf->sib;
++  }
++
++  /* Walk through all passed arguments. */
++  for (o = L->base+1, narg = 1; o < top; o++, narg++) {
++    CTypeID did;
++    CType *d;
++    CTSize sz, esz = 0;
++    MSize n;
++    int isva = 0;
++    uint8_t *dp;
++
++    if (fid) {  /* Get argument type from field. */
++      CType *ctf = ctype_get(cts, fid);
++      fid = ctf->sib;
++      lj_assertL(ctype_isfield(ctf->info), "field expected");
++      did = ctype_cid(ctf->info);
++    } else {
++      if (!(info & CTF_VARARG))
++	lj_err_caller(L, LJ_ERR_FFI_NUMARG);  /* Too many arguments. */
++      did = lj_ccall_ctid_vararg(cts, o);  /* Infer vararg type. */
++      isva = 1;
++    }
++    d = ctype_raw(cts, did);
++    sz = d->size;
++
++    if (ctype_isnum(d->info)) {
++      if (sz > 8) goto err_nyi;
++    } else if (ctype_isvector(d->info)) {
++      goto err_nyi;
++    } else if (ctype_isstruct(d->info) || ctype_iscomplex(d->info)) {
++      /* Passed by value in the slots. Varargs: only there. */
++      if (!isva) {
++	esz = ccall_xp_fppair(cts, d);
++	if (ctype_iscomplex(d->info) && !esz) goto err_nyi;
++      }
++    } else {
++      sz = CTSIZE_PTR;
++    }
++    n = (sz + CTSIZE_PTR-1) / CTSIZE_PTR;  /* Number of slots needed. */
++    if (nslot + n > CCALL_NUM_GPR + CCALL_NUM_STACK) {
++    err_nyi:
++      lj_err_caller(L, LJ_ERR_FFI_NYICALL);
++    }
++    dp = slots + nslot*CTSIZE_PTR;
++    nslot += n;
++    lj_cconv_ct_tv(cts, d, dp, o, CCF_ARG(narg));
++
++    if (ctype_isinteger_or_bool(d->info) || ctype_isenum(d->info)) {
++      /* Integers are right-justified and extended to 64 bits. */
++      CTSize isz = d->size;
++      int uns = (d->info & CTF_UNSIGNED);
++      int64_t v;
++      if (isz == 1)
++	v = uns ? (int64_t)*(uint8_t *)dp : (int64_t)*(int8_t *)dp;
++      else if (isz == 2)
++	v = uns ? (int64_t)*(uint16_t *)dp : (int64_t)*(int16_t *)dp;
++      else if (isz == 4)
++	v = uns ? (int64_t)*(uint32_t *)dp : (int64_t)*(int32_t *)dp;
++      else
++	v = *(int64_t *)dp;
++      *(int64_t *)dp = v;
++    } else if (ctype_isfp(d->info)) {
++      /* Floats are left-justified in their slot (as written above). */
++      if (!isva && nfpr < CCALL_NARG_FPR) {
++	if (sz == sizeof(float))
++	  cc->fpr[nfpr].f = *(float *)dp;
++	else
++	  cc->fpr[nfpr].d = *(double *)dp;
++	nfpr++;
++      }
++    } else if (esz) {
++      /* FP pair: each element goes to the next free FPR, otherwise it is
++      ** passed in its place in the slots. */
++      int i;
++      for (i = 0; i < 2 && nfpr < CCALL_NARG_FPR; i++, nfpr++) {
++	if (esz == sizeof(float))
++	  cc->fpr[nfpr].f = ((float *)dp)[i];
++	else
++	  cc->fpr[nfpr].d = ((double *)dp)[i];
++      }
++    }
++  }
++  if (fid) lj_err_caller(L, LJ_ERR_FFI_NUMARG);  /* Too few arguments. */
++
++  cc->nsp = nslot > CCALL_NUM_GPR ?
++	    (uint8_t)((nslot - CCALL_NUM_GPR)*CTSIZE_PTR) : 0;
++  cc->spadj = 0;
++  return 0;
++}
++
++#endif
++
+ /* -- Common C call handling ---------------------------------------------- */
+ 
+ /* Infer the destination CTypeID for a vararg argument.
+@@ -1000,6 +1264,7 @@ CTypeID lj_ccall_ctid_vararg(CTState *cts, cTValue *o)
+   }
+ }
+ 
++#if !LJ_ABI_XPLINK
+ /* Setup arguments for C call.
+ ** Note: may reallocate cts->tab and invalidate CType pointers.
+ */
+@@ -1229,6 +1494,7 @@ static int ccall_set_args(lua_State *L, CTState *cts, CType *ct,
+     cc->spadj += (((cc->nsp - CCALL_SPS_FREE * CTSIZE_PTR) + 15u) & ~15u);
+   return gcsteps;
+ }
++#endif
+ 
+ /* Get results from C call. */
+ static int ccall_get_results(lua_State *L, CTState *cts, CType *ct,
+@@ -1288,7 +1554,11 @@ int lj_ccall_func(lua_State *L, GCcdata *cd)
+     cc.func = (void (*)(void))cdata_getptr(cdataptr(cd), sz);
+     gcsteps = ccall_set_args(L, cts, ct, &cc);
+     cts->cb.slot = ~0u;
++#if LJ_ABI_XPLINK
++    ccall_xp_call(&cc);
++#else
+     lj_vm_ffi_call(&cc);
++#endif
+     if (cts->cb.slot != ~0u) {  /* Blacklist function that called a callback. */
+       TValue tv;
+       tv.u64 = ((uintptr_t)(void *)cc.func >> 2) | U64x(800000000, 00000000);
+diff --git a/src/lj_ccall.h b/src/lj_ccall.h
+index 402ef2c4..083d99e7 100644
+--- a/src/lj_ccall.h
++++ b/src/lj_ccall.h
+@@ -129,6 +129,26 @@ typedef union FPRArg {
+   struct { LJ_ENDIAN_LOHI(float f; , float g;) };
+ } FPRArg;
+ 
++#elif LJ_TARGET_S390X && LJ_ABI_XPLINK
++
++/* z/OS XPLINK64. Arguments occupy 8 byte slots: slots 0-2 are passed in
++** r1-r3 (gpr[]), the others in the argument area (stack[], which directly
++** follows gpr[]). The first four FP arguments are passed in f0, f2, f4, f6.
++** Results: r3, f0 (+f2), aggregates up to 24 bytes in r1-r3 (gpr[]).
++*/
++#define CCALL_NARG_GPR		3	/* Slots 0-2: r1, r2, r3. */
++#define CCALL_NARG_FPR		4	/* f0, f2, f4, f6. */
++#define CCALL_NRET_GPR		3	/* r1-r3 (scalars in r3). */
++#define CCALL_NRET_FPR		2	/* f0, f2. */
++#define CCALL_SPS_EXTRA		0
++#define CCALL_SPS_FREE		0
++
++typedef intptr_t GPRArg;
++typedef union FPRArg {
++  double d;
++  float f;	/* Short float: high half of the FPR. */
++} FPRArg;
++
+ #elif LJ_TARGET_S390X
+ 
+ #define CCALL_NARG_GPR		5	/* GPR 2,3,4,5,6 */
+@@ -203,6 +223,12 @@ typedef LJ_ALIGN(CCALL_ALIGN_CALLSTATE) struct CCallState {
+   GPRArg stack[CCALL_NUM_STACK];	/* Stack slots. */
+ } CCallState;
+ 
++#if LJ_ABI_XPLINK
++/* The argument slots in gpr[] and stack[] form one array. */
++LJ_STATIC_ASSERT(offsetof(CCallState, stack) ==
++		 offsetof(CCallState, gpr) + CCALL_NUM_GPR*sizeof(GPRArg));
++#endif
++
+ /* -- C call handling ----------------------------------------------------- */
+ 
+ /* Really belongs to lj_vm.h. */
+diff --git a/src/lj_ccallback.c b/src/lj_ccallback.c
+index 34913883..87608696 100644
+--- a/src/lj_ccallback.c
++++ b/src/lj_ccallback.c
+@@ -23,7 +23,12 @@
+ 
+ /* -- Target-specific handling of callback slots -------------------------- */
+ 
++#if LJ_ABI_XPLINK
++/* Descriptors in normal memory, 32 bytes each: same slot count as x64. */
++#define CALLBACK_MCODE_SIZE	(LJ_PAGESIZE * LJ_NUM_CBPAGE * 4)
++#else
+ #define CALLBACK_MCODE_SIZE	(LJ_PAGESIZE * LJ_NUM_CBPAGE)
++#endif
+ 
+ #if LJ_OS_NOJIT
+ 
+@@ -32,6 +37,16 @@
+ #define CALLBACK_OFS2SLOT(ofs)	(0*(ofs))
+ #define CALLBACK_MAX_SLOT	0
+ 
++#elif LJ_ABI_XPLINK
++
++/* z/OS XPLINK: a C function pointer points to a function descriptor
++** {environment, entry}. Each slot is a descriptor {self, entry, g, slot}:
++** the entry is lj_vm_ffi_callback for all slots and gets the environment
++** (the slot address) in r5. No machine code is needed.
++*/
++#define CALLBACK_MCODE_HEAD	0
++#define CALLBACK_MCODE_SLOTSZ	32
++
+ #elif LJ_TARGET_X86ORX64
+ 
+ #if LJ_ABI_BRANCH_TRACK
+@@ -260,6 +275,20 @@ static void *callback_mcode_init(global_State *g, uint32_t *page)
+   }
+   return p;
+ }
++#elif LJ_ABI_XPLINK
++static void *callback_mcode_init(global_State *g, uintptr_t *p)
++{
++  uintptr_t entry = (uintptr_t)LJ_VMCODE(lj_vm_ffi_callback);
++  MSize slot;
++  for (slot = 0; slot < CALLBACK_MAX_SLOT; slot++) {
++    p[0] = (uintptr_t)p;  /* Environment (r5): this slot. */
++    p[1] = entry;
++    p[2] = (uintptr_t)(void *)g;
++    p[3] = slot;
++    p += CALLBACK_MCODE_SLOTSZ/sizeof(uintptr_t);
++  }
++  return p;
++}
+ #else
+ /* Missing support for this architecture. */
+ #define callback_mcode_init(g, p)	(p)
+@@ -267,7 +296,11 @@ static void *callback_mcode_init(global_State *g, uint32_t *page)
+ 
+ /* -- Machine code management --------------------------------------------- */
+ 
+-#if LJ_TARGET_WINDOWS
++#if LJ_ABI_XPLINK
++
++/* Descriptors are data: use the allocator. */
++
++#elif LJ_TARGET_WINDOWS
+ 
+ #define WIN32_LEAN_AND_MEAN
+ #include <windows.h>
+@@ -301,7 +334,9 @@ static void callback_mcode_new(CTState *cts)
+   void *p, *pe;
+   if (CALLBACK_MAX_SLOT == 0)
+     lj_err_caller(cts->L, LJ_ERR_FFI_CBACKOV);
+-#if LJ_TARGET_WINDOWS
++#if LJ_ABI_XPLINK
++  p = lj_mem_new(cts->L, sz);
++#elif LJ_TARGET_WINDOWS
+   p = LJ_WIN_VALLOC(NULL, sz, MEM_RESERVE|MEM_COMMIT, PAGE_READWRITE);
+   if (!p)
+     lj_err_caller(cts->L, LJ_ERR_FFI_CBACKOV);
+@@ -323,7 +358,9 @@ static void callback_mcode_new(CTState *cts)
+   lj_assertCTS((size_t)((char *)pe - (char *)p) <= sz,
+ 	       "miscalculated CALLBACK_MAX_SLOT");
+   lj_mcode_sync(p, (char *)p + sz);
+-#if LJ_TARGET_WINDOWS
++#if LJ_ABI_XPLINK
++  /* Nothing to protect. */
++#elif LJ_TARGET_WINDOWS
+   {
+     DWORD oprot;
+     LJ_WIN_VPROTECT(p, sz, PAGE_EXECUTE_READ, &oprot);
+@@ -343,7 +380,9 @@ void lj_ccallback_mcode_free(CTState *cts)
+   size_t sz = (size_t)CALLBACK_MCODE_SIZE;
+   void *p = cts->cb.mcode;
+   if (p == NULL) return;
+-#if LJ_TARGET_WINDOWS
++#if LJ_ABI_XPLINK
++  lj_mem_free(cts->g, p, sz);
++#elif LJ_TARGET_WINDOWS
+   VirtualFree(p, 0, MEM_RELEASE);
+   UNUSED(sz);
+ #elif LJ_TARGET_POSIX
+@@ -553,6 +592,19 @@ void lj_ccallback_mcode_free(CTState *cts)
+   if (ctype_isfp(ctr->info) && ctr->size == sizeof(float)) \
+     ((float *)dp)[1] = *(float *)dp;
+ 
++#elif LJ_TARGET_S390X && LJ_ABI_XPLINK
++
++/* Each argument uses a slot (r1-r3, then the caller's argument area), the
++** first four FP arguments are in f0, f2, f4, f6 instead.
++*/
++#define CALLBACK_HANDLE_REGARG \
++  if (isfp && nfpr < CCALL_NARG_FPR) { \
++    sp = &cts->cb.fpr[nfpr++]; \
++    if (ngpr < maxgpr) ngpr++; else nsp++; \
++    goto done; \
++  } \
++  if (ngpr < maxgpr) { sp = &cts->cb.gpr[ngpr++]; goto done; }
++
+ #elif LJ_TARGET_S390X
+ 
+ #define CALLBACK_HANDLE_REGARG \
+@@ -652,6 +704,9 @@ static void callback_conv_args(CTState *cts, lua_State *L)
+       if (LJ_BE && cta->size < CTSIZE_PTR
+ #if LJ_TARGET_MIPS64
+ 	  && !(isfp && nsp)
++#endif
++#if LJ_TARGET_S390X
++	  && !isfp  /* Floats are in the high half of an FPR or slot. */
+ #endif
+ 	 )
+ 	sp = (void *)((uint8_t *)sp + CTSIZE_PTR-cta->size);
+@@ -713,6 +768,12 @@ static void callback_conv_result(CTState *cts, lua_State *L, TValue *o)
+     if (ctr->size <= 4 &&
+ 	(LJ_ABI_SOFTFP || ctype_isinteger_or_bool(ctr->info)))
+       *(int64_t *)dp = (int64_t)*(int32_t *)dp;
++#elif LJ_ABI_XPLINK
++    /* Integer results are extended to 64 bits (caller may use all of r3). */
++    if (ctr->size <= 4 &&
++	(ctype_isinteger_or_bool(ctr->info) || ctype_isenum(ctr->info)))
++      *(int64_t *)dp = (ctr->info & CTF_UNSIGNED) ?
++		       (int64_t)*(uint32_t *)dp : (int64_t)*(int32_t *)dp;
+ #elif LJ_TARGET_X64
+     /* Always zero-extend results to 64 bits. */
+     if (ctr->size <= 4 && ctype_isinteger_or_bool(ctr->info))
+diff --git a/src/lj_clib.c b/src/lj_clib.c
+index 283b6e42..2ee98e80 100644
+--- a/src/lj_clib.c
++++ b/src/lj_clib.c
+@@ -33,6 +33,30 @@
+ #define CLIB_DEFHANDLE	NULL
+ #endif
+ 
++#if LJ_TARGET_ZOS
++#include "lj_clib_zos.h"
++
++/* dlerror() returns EBCDIC text, also in ASCII mode. */
++static const char *clib_dlerror(void)
++{
++  static char buf[512];
++  const char *e = dlerror();
++  size_t i, n;
++  if (!e) return NULL;
++  n = strlen(e);
++  if (n >= sizeof(buf)) n = sizeof(buf)-1;
++  memcpy(buf, e, n);
++  buf[n] = '\0';
++  for (i = 0; i < n; i++)
++    if ((unsigned char)buf[i] >= 0x80) {  /* Not ASCII: convert. */
++      __e2a_l(buf, n);
++      break;
++    }
++  return buf;
++}
++#define dlerror		clib_dlerror
++#endif
++
+ LJ_NORET LJ_NOINLINE static void clib_error_(lua_State *L)
+ {
+   lj_err_callermsg(L, dlerror());
+@@ -140,6 +164,11 @@ static void clib_unloadlib(CLibrary *cl)
+ static void *clib_getsym(CLibrary *cl, const char *name)
+ {
+   void *p = dlsym(cl->handle, name);
++#if LJ_TARGET_ZOS
++  /* C runtime functions are not exported: see lj_clib_zos.h. */
++  if (!p && cl->handle == CLIB_DEFHANDLE && (p = clib_zos_getsym(name)))
++    (void)dlerror();  /* Clear the error of dlsym(). */
++#endif
+   return p;
+ }
+ 
+diff --git a/src/lj_clib_zos.h b/src/lj_clib_zos.h
+new file mode 100644
+index 00000000..412a8e7b
+--- /dev/null
++++ b/src/lj_clib_zos.h
+@@ -0,0 +1,87 @@
++/*
++** z/OS: C library functions for the default C library namespace (ffi.C).
++**
++** dlsym() on z/OS only finds symbols that a program or DLL exports, not the
++** functions of the C runtime (Language Environment). ffi.C looks up the
++** exported symbols first and then this table. The addresses are taken in
++** C, so they are the variants for the character mode LuaJIT is built with
++** (e.g. ASCII with zoslib). Like dlsym(), they are function descriptors.
++*/
++
++#ifndef _LJ_CLIB_ZOS_H
++#define _LJ_CLIB_ZOS_H
++
++#include <errno.h>
++#include <string.h>
++#include <stdlib.h>
++#include <stdio.h>
++#include <unistd.h>
++#include <fcntl.h>
++#include <time.h>
++#include <locale.h>
++#include <signal.h>
++#include <poll.h>
++#include <pwd.h>
++#include <grp.h>
++#include <dirent.h>
++#include <sys/ioctl.h>
++#include <sys/time.h>
++#include <sys/stat.h>
++#include <sys/resource.h>
++#include <sys/wait.h>
++
++#define CLIB_ZOS_FUNCS(_) \
++  /* string.h */ \
++  _(memchr) _(memcmp) _(memcpy) _(memmove) _(memset) _(strcat) _(strchr) \
++  _(strcmp) _(strcoll) _(strcpy) _(strcspn) _(strdup) _(strerror) \
++  _(strlen) _(strncat) _(strncmp) _(strncpy) _(strpbrk) _(strrchr) \
++  _(strspn) _(strstr) _(strtok) \
++  /* stdlib.h */ \
++  _(abort) _(abs) _(atoi) _(atol) _(atof) _(bsearch) _(calloc) _(exit) \
++  _(free) _(getenv) _(labs) _(malloc) _(qsort) _(rand) _(realloc) \
++  _(setenv) _(srand) _(strtod) _(strtol) _(strtoll) _(strtoul) \
++  _(strtoull) _(system) _(unsetenv) _(mkstemp) _(realpath) \
++  /* stdio.h */ \
++  _(fclose) _(fdopen) _(feof) _(ferror) _(fflush) _(fgets) _(fileno) \
++  _(fopen) _(fprintf) _(fputc) _(fputs) _(fread) _(fseek) _(ftell) \
++  _(fwrite) _(getchar) _(perror) _(printf) _(putchar) _(puts) \
++  _(remove) _(rename) _(snprintf) _(sprintf) _(sscanf) \
++  /* unistd.h, fcntl.h */ \
++  _(_exit) _(access) _(chdir) _(close) _(dup) _(dup2) _(execv) _(execvp) \
++  _(execl) _(fork) _(fsync) _(getcwd) _(getegid) _(geteuid) _(getgid) \
++  _(gethostname) _(getpgrp) _(getpid) _(getppid) _(getuid) _(isatty) \
++  _(link) _(lseek) _(pipe) _(read) _(readlink) _(rmdir) _(setsid) \
++  _(sleep) _(symlink) _(sysconf) _(ttyname) _(unlink) _(usleep) \
++  _(write) _(open) _(fcntl) _(ioctl) \
++  /* time */ \
++  _(clock) _(clock_gettime) _(difftime) _(gettimeofday) _(gmtime) \
++  _(localtime) _(mktime) _(nanosleep) _(strftime) _(time) \
++  /* other POSIX */ \
++  _(chmod) _(closedir) _(getgrgid) _(getgrnam) _(getpwnam) _(getpwuid) \
++  _(getrusage) _(kill) _(mkdir) _(opendir) _(poll) _(raise) _(readdir) \
++  _(setlocale) _(umask) _(waitpid)
++
++typedef struct ClibZosSym {
++  const char *name;
++  void *p;
++} ClibZosSym;
++
++#define CLIB_ZOS_SYM(name)	{ #name, (void *)&name },
++static const ClibZosSym clib_zos_syms[] = {
++  CLIB_ZOS_FUNCS(CLIB_ZOS_SYM)
++  { NULL, NULL }
++};
++#undef CLIB_ZOS_SYM
++
++static void *clib_zos_getsym(const char *name)
++{
++  const ClibZosSym *s;
++  for (s = clib_zos_syms; s->name; s++)
++    if (!strcmp(s->name, name))
++      return s->p;
++  if (!strcmp(name, "errno"))  /* A macro for (*__errno()) on z/OS. */
++    return (void *)&errno;
++  return NULL;
++}
++
++#endif
+diff --git a/src/lj_mcode.c b/src/lj_mcode.c
+index edcc4bd9..e88651f2 100644
+--- a/src/lj_mcode.c
++++ b/src/lj_mcode.c
+@@ -44,7 +44,8 @@ void lj_mcode_sync(void *start, void *end)
+ #ifdef LUAJIT_USE_VALGRIND
+   VALGRIND_DISCARD_TRANSLATIONS(start, (char *)end-(char *)start);
+ #endif
+-#if LJ_TARGET_X86ORX64
++#if LJ_TARGET_X86ORX64 || LJ_TARGET_S390X
++  /* Instruction fetches see prior stores on z/Architecture. */
+   UNUSED(start); UNUSED(end);
+ #elif LJ_TARGET_WINDOWS
+   FlushInstructionCache(GetCurrentProcess(), start, (char *)end-(char *)start);
+diff --git a/src/vm_s390x.dasc b/src/vm_s390x.dasc
+index 16781188..4ae164c6 100644
+--- a/src/vm_s390x.dasc
++++ b/src/vm_s390x.dasc
+@@ -2329,6 +2329,55 @@ static void build_subroutines(BuildCtx *ctx)
+   |  lgr CARG1, r1
+   |  j ->vm_unwind_ff
+   |
++  |.if FFI
++  |// lj_vm_ffi_call is in C on z/OS (lj_ccall.c): C runtime functions
++  |// check the FP mode in the PPA1 of their caller.
++  |
++  |// Callback entry, XPLINK: the descriptor of the callback slot passes
++  |// the slot address in r5 (see lj_ccallback.c). Store the arguments in
++  |// CTState->cb and enter the interpreter via vm_ffi_callback.
++  |.type XPCTS, CTState, r7
++  |->xp_vm_ffi_callback:
++  |  stmg r4, r15, (2048-XP_DSA)(r4)
++  |  lay r4, -XP_DSA(r4)
++  |  std f8, 2176(r4)
++  |  std f9, 2184(r4)
++  |  std f10, 2192(r4)
++  |  std f11, 2200(r4)
++  |  std f12, 2208(r4)
++  |  std f13, 2216(r4)
++  |  std f14, 2224(r4)
++  |  std f15, 2232(r4)
++  |  lg r6, 16(r5)			// global_State *.
++  |  lg XPCTS, GL:r6->ctype_state
++  |  lg r0, 24(r5)			// Slot number.
++  |  st r0, XPCTS->cb.slot
++  |  stmg r1, r3, XPCTS->cb.gpr[0]	// Slots 0-2.
++  |  std f0, XPCTS->cb.fpr[0]
++  |  std f2, XPCTS->cb.fpr[1]
++  |  std f4, XPCTS->cb.fpr[2]
++  |  std f6, XPCTS->cb.fpr[3]
++  |  la r0, (2048+XP_DSA+128+24)(r4)	// Slot 3 in the caller's arg area.
++  |  stg r0, XPCTS->cb.stack
++  |  lay sp, (2048-160)(r4)
++  |  lgr CARG1, r6
++  |  lgr CARG2, XPCTS
++  |  brasl r14, ->vm_ffi_callback
++  |  lay r4, -(2048-160)(sp)
++  |  lgr r3, CRET1
++  |  ld f8, 2176(r4)
++  |  ld f9, 2184(r4)
++  |  ld f10, 2192(r4)
++  |  ld f11, 2200(r4)
++  |  ld f12, 2208(r4)
++  |  ld f13, 2216(r4)
++  |  ld f14, 2224(r4)
++  |  ld f15, 2232(r4)
++  |  lmg r7, r15, 2072(r4)
++  |  lay r4, XP_DSA(r4)
++  |  b 2(r7)
++  |.endif
++  |
+   |// Numeric conversions (XPLINK, called from C).
+   |->xp_vm_num2int_check:
+   |  j ->vm_num2int_check
+@@ -2362,16 +2411,54 @@ static void build_subroutines(BuildCtx *ctx)
+   |
+   |// Handler for callback functions. Callback slot number in ah/al.
+   |->vm_ffi_callback:
++  |.if ZOS and FFI
++  |  // (global_State *g, CTState *cts), arguments are in cts->cb already.
++  |  saveregs
++  |  lgr DISPATCH, CARG1
++  |  aghi DISPATCH, GG_G2DISP
++  |  lgr CARG1, CARG2			// CTState *cts
++  |  lgr CARG2, sp			// void *cf
++  |  stg CARG1, SAVE_PC			// Any value outside of bytecode is ok.
++  |  ccall lj_ccallback_enter		// (CTState *cts, void *cf)
++  |  // lua_State * returned in r2 (CRET1).
++  |  lgr L:RB, CRET1
++  |  set_vmstate INTERP
++  |  lg BASE, L:RB->base
++  |  lg RD, L:RB->top
++  |  sgr RD, BASE
++  |  lg LFUNC:RB, -16(BASE)
++  |  cleartp LFUNC:RB
++  |  srlg RD, RD, 3
++  |  aghi RD, 1
++  |  ins_callt
++  |.else
+   |  stg r0, 0
+   |  stg r0, 0
++  |.endif
+   |
+   |->cont_ffi_callback:			// Return from FFI callback.
++  |.if ZOS and FFI
++  |  // BASE = base, RC = result, RB = meta base
++  |  .type CTSTATE, CTState, r8
++  |  lg L:RA, SAVE_L
++  |  lg CTSTATE, (DISPATCH_GL(ctype_state))(DISPATCH)
++  |  stg L:RA, CTSTATE->L
++  |  stg BASE, L:RA->base
++  |  stg RB, L:RA->top
++  |  lgr CARG1, CTSTATE
++  |  lgr CARG2, RC
++  |  ccall lj_ccallback_leave		// (CTState *cts, TValue *o)
++  |  lg CRET1, CTSTATE->cb.gpr[0]
++  |  ld f0, CTSTATE->cb.fpr[0]
++  |  j ->vm_leave_unw
++  |.else
+   |  stg r0, 0
+   |  stg r0, 0
++  |.endif
+   |
+   |->vm_ffi_call:			// Call C function via FFI.
+   |  // Caveat: needs special frame unwinding, see below.
+-  |.if FFI
++  |.if FFI and not ZOS
+   |  .type CCSTATE, CCallState, r8
+   |  stmg r6, r15, 48(sp)
+   |  lgr r13, sp			// Use r13 as frame pointer.
+-- 
+2.54.0 (Apple Git-157)
+
