@@ -5,7 +5,7 @@
 # LuaJIT has no releases: the v2.1 branch is pinned to a commit so that
 # builds are reproducible. The s390x interpreter comes from LuaJIT PR #631
 # (patches/0001), the z/OS (XPLINK64) support and the JIT compiler from
-# patches/0002-0006.
+# patches/0002-0007.
 LUAJIT_COMMIT="1ee778a4e37122d8ca7d5733c590a47dafd6b15c"
 # Commit time of LUAJIT_COMMIT (.relver in the tarball): LuaJIT's version
 # is 2.1.<commit time>. Update both together.

@@ -1,0 +1,66 @@
+diff --git a/dynasm/dasm_s390x.lua b/dynasm/dasm_s390x.lua
+index ce5fd25..3e77e64 100644
+--- a/dynasm/dasm_s390x.lua
++++ b/dynasm/dasm_s390x.lua
+@@ -1544,7 +1544,7 @@ map_op[".long_*"] = function(params)
+     local n = tonumber(p)
+     if not n then werror("bad immediate `"..p.."'") end
+     if n < 0 then n = n + 2^32 end
+-    wputhw(math.floor(n / 65536))
++    wputhw((n - n % 65536) / 65536) -- No math library in minilua.
+     wputhw(n % 65536)
+     if secpos+2 > maxsecpos then wflush() end
+   end
+diff --git a/src/vm_s390x.dasc b/src/vm_s390x.dasc
+index 9a413bf..36a8dce 100644
+--- a/src/vm_s390x.dasc
++++ b/src/vm_s390x.dasc
+@@ -2473,7 +2473,9 @@ static void build_subroutines(BuildCtx *ctx)
+   |// CFRAME_SPACE below the cframe of the resumer.
+   |//
+   |// Clobbers r0, r5, r6.
+-  |.define XP_DSA, 192			// DSA size of xp_entry.
++  |// The DSA of xp_entry (and of xp_vm_ffi_callback) holds r4-r15 at
++  |// DSA+2048+0, f8-f15 at DSA+2048+128 and VR16-VR23 at DSA+2048+192.
++  |.define XP_DSA, 320			// DSA size of xp_entry.
+   |.define XP_MARK, 112			// Unused word in the xp_entry DSA.
+   |.define XP_CF2DSA, (2048-160-CFRAME_SPACE)
+   |.define XP_CF2C, (XP_CF2DSA-XP_DSA)
+@@ -2579,6 +2581,13 @@ static void build_subroutines(BuildCtx *ctx)
+   |  std f13, 2216(r4)
+   |  std f14, 2224(r4)
+   |  std f15, 2232(r4)
++  |  // XPLINK: VR16-VR23 are callee-saved, and C code keeps values in them
++  |  // across calls. Save them here: a Lua error unwinds to the cframe below
++  |  // and returns through this epilogue, skipping the epilogues of the C
++  |  // frames in between, which may have changed them. DynASM has no vector
++  |  // instructions, so encode them: VSTM V16,V23,2240(r4) and a NOPR.
++  |  // 2240 is 2048+192, see XP_DSA.
++  |  .long 0xe70748c0, 0x0c3e0700
+   |  lg CARG4, (2048+XP_DSA+152)(r4)	// 4th arg from the caller's arg area.
+   |  lay sp, (2048-160)(r4)
+   |  lay r0, -CFRAME_SPACE(sp)		// Mark the cframe, see xp_frame.
+@@ -2598,6 +2607,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  ld f13, 2216(r4)
+   |  ld f14, 2224(r4)
+   |  ld f15, 2232(r4)
++  |  .long 0xe70748c0, 0x0c360700		// VLM V16,V23,2240(r4) and a NOPR.
+   |  lmg r7, r15, 2072(r4)
+   |  lay r4, XP_DSA(r4)
+   |  b 2(r7)
+@@ -2640,6 +2650,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  std f13, 2216(r4)
+   |  std f14, 2224(r4)
+   |  std f15, 2232(r4)
++  |  .long 0xe70748c0, 0x0c3e0700		// VSTM V16,V23,2240(r4), see xp_entry.
+   |  lg r6, 16(r5)			// global_State *.
+   |  lg XPCTS, GL:r6->ctype_state
+   |  lg r0, 24(r5)			// Slot number.
+@@ -2667,6 +2678,7 @@ static void build_subroutines(BuildCtx *ctx)
+   |  ld f13, 2216(r4)
+   |  ld f14, 2224(r4)
+   |  ld f15, 2232(r4)
++  |  .long 0xe70748c0, 0x0c360700		// VLM V16,V23,2240(r4) and a NOPR.
+   |  lmg r7, r15, 2072(r4)
+   |  lay r4, XP_DSA(r4)
+   |  b 2(r7)
